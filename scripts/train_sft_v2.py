@@ -34,6 +34,7 @@ ADAPTER_DIR = os.path.join(ROOT, "adapters", "sft_v2")
 ADAPTER_FILE = os.path.join(ADAPTER_DIR, "adapters.safetensors")
 LOG_PATH = os.path.join(ROOT, "results", "sft_v2_training_log.txt")
 CONFIG_PATH = os.path.join(ADAPTER_DIR, "train_v2_config.json")
+YAML_CONFIG_PATH = os.path.join(ROOT, "configs", "train_v2_rank16.yaml")
 
 
 def _stage_v2_data() -> None:
@@ -46,13 +47,7 @@ def _stage_v2_data() -> None:
             os.symlink(os.path.relpath(target, V2_DATA_DIR), link)
 
 
-def main() -> None:
-    _stage_v2_data()
-    os.makedirs(ADAPTER_DIR, exist_ok=True)
-    os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
-
-    resume = ADAPTER_FILE if os.path.exists(ADAPTER_FILE) else None
-
+def _build_cmd(resume: str | None) -> list[str]:
     cmd = [
         sys.executable, "-m", "mlx_lm.lora",
         "--model", MODEL,
@@ -70,11 +65,15 @@ def main() -> None:
         "--val-batches", "25",
         "--adapter-path", ADAPTER_DIR,
         "--seed", "42",
+        "-c", YAML_CONFIG_PATH,
     ]
     if resume:
         cmd += ["--resume-adapter-file", resume]
+    return cmd
 
-    config = {
+
+def _build_config(resume: str | None) -> dict:
+    return {
         "model": MODEL,
         "iters": 600,
         "batch_size": 1,
@@ -87,6 +86,17 @@ def main() -> None:
         "data_dir": V2_DATA_DIR,
         "train_file": "train_v2.jsonl",
     }
+
+
+def main() -> None:
+    _stage_v2_data()
+    os.makedirs(ADAPTER_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+
+    resume = ADAPTER_FILE if os.path.exists(ADAPTER_FILE) else None
+
+    cmd = _build_cmd(resume)
+    config = _build_config(resume)
     with open(CONFIG_PATH, "w") as f:
         json.dump(config, f, indent=2)
 
