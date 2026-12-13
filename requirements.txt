@@ -1,0 +1,15 @@
+# Pinned environment for Phase 0 (LoRA feasibility smoke test)
+# Verified working on: macOS 27.2.0, MacBook Air M5 (Mac17,3), 16 GB unified memory, Python 3.14.6
+# MLX accelerator: Apple M5 GPU via Metal (mlx.default_device() = Device(gpu, 0))
+mlx==0.32.5
+mlx-lm==0.32.2
+numpy==2.5.1
+
+# Transitive deps pulled in by mlx-lm (pinned for reproducibility)
+huggingface-hub==2.7.0
+transformers==5.27.1
+tokenizers==0.23.3
+safetensors==0.8.0
+kernels==0.19.1
+mlx-metal==0.32.5
+hf-xet==1.8.2
