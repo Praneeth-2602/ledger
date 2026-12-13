@@ -12,6 +12,7 @@ Usage:
 from __future__ import annotations
 
 import importlib.util
+import argparse
 import json
 import os
 import sys
@@ -74,9 +75,13 @@ def _metrics(rs):
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Run section-5 eval for the SFT adapter.")
+    parser.add_argument("--adapter", default=ADAPTER_DIR, help="Path to the LoRA adapter directory.")
+    parser.add_argument("--out", default=os.path.join(ROOT, "results", "eval_v1.json"), help="Output JSON path.")
+    args = parser.parse_args()
     rb = _load_rb_helpers()
     conn = connect()
-    model, tokenizer = load(MODEL, adapter_path=ADAPTER_DIR)
+    model, tokenizer = load(MODEL, adapter_path=args.adapter)
 
     records = []
     for split in ("dev", "test"):
@@ -128,12 +133,12 @@ def main() -> None:
 
     report = {
         "model": MODEL,
-        "adapter": ADAPTER_DIR,
+        "adapter": args.adapter,
         "overall": overall,
         "per_slice": per_slice,
         "per_split": per_split,
     }
-    out = os.path.join(ROOT, "results", "eval_v1.json")
+    out = args.out
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "w") as f:
         json.dump(report, f, indent=2)

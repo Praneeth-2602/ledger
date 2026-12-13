@@ -1,0 +1,64 @@
+{
+  "model": "mlx-community/Qwen2.5-3B-Instruct-4bit",
+  "adapter": "/Users/praneethpalugula/P-drive/Projects/ml/Ledger/adapters/sft_v1",
+  "overall": {
+    "schema_validity": 1.0,
+    "tool_selection": 0.732,
+    "execution_accuracy": 0.5317073170731708,
+    "numeric_faithfulness": 0.19,
+    "abstention_f1": 0.32352941176470584,
+    "n": 1000
+  },
+  "per_slice": {
+    "single": {
+      "schema_validity": 1.0,
+      "tool_selection": 1.0,
+      "execution_accuracy": 0.7620578778135049,
+      "numeric_faithfulness": 0.012861736334405145,
+      "abstention_f1": 0.0,
+      "n": 311
+    },
+    "multi": {
+      "schema_validity": 1.0,
+      "tool_selection": 0.7119266055045872,
+      "execution_accuracy": 0.5579964850615114,
+      "numeric_faithfulness": 0.28073394495412846,
+      "abstention_f1": 0.0,
+      "n": 545
+    },
+    "unanswerable": {
+      "schema_validity": 1.0,
+      "tool_selection": 0.3707865168539326,
+      "execution_accuracy": 0.0,
+      "numeric_faithfulness": 0.3707865168539326,
+      "abstention_f1": 0.5409836065573771,
+      "n": 89
+    },
+    "ambiguous": {
+      "schema_validity": 1.0,
+      "tool_selection": 0.0,
+      "execution_accuracy": 0.0,
+      "numeric_faithfulness": 0.0,
+      "abstention_f1": 0.0,
+      "n": 55
+    }
+  },
+  "per_split": {
+    "dev": {
+      "schema_validity": 1.0,
+      "tool_selection": 0.724,
+      "execution_accuracy": 0.5230024213075061,
+      "numeric_faithfulness": 0.19,
+      "abstention_f1": 0.32727272727272727,
+      "n": 500
+    },
+    "test": {
+      "schema_validity": 1.0,
+      "tool_selection": 0.74,
+      "execution_accuracy": 0.5405405405405406,
+      "numeric_faithfulness": 0.19,
+      "abstention_f1": 0.3191489361702128,
+      "n": 500
+    }
+  }
+}
