@@ -18,10 +18,9 @@ Build and fine-tune a small language model that answers supply planners' questio
 
 - **Machine:** MacBook Air M5 (16 GB base; 24 or 32 GB if configured). Memory is the limit, not compute. The Air is fanless, so long runs throttle: train in chunks with checkpoints.
 - **Training:** `mlx-lm` LoRA/QLoRA tooling (`mlx_lm.lora`, `mlx_lm.fuse`, `mlx_lm.convert` for quantization).
-- **Dev model:** a 3B-class instruct model with good tool-calling behavior, chosen in Phase 0 by running the baseline.
-- **Stretch model:** a 7-8B model, only on 24-32 GB RAM or a short rented GPU run for the final result.
+- **Model:** a 3B-class instruct model with good tool-calling behavior (Qwen2.5-3B-Instruct-4bit), chosen in Phase 0 by running the baseline. Only the 3B model is fine-tuned; larger models are not feasible on this 16 GB fanless Air and are out of scope.
 - **Data and tooling:** DuckDB, statsforecast and/or LightGBM, Python, pytest, Streamlit or Grafana for the dashboard.
-- **Preference tuning:** DPO is optional. MLX tooling for it is less mature, so the default is rejection-sampling SFT (train on validated or planner-corrected outputs). Run DPO on rented GPU only if needed.
+- **Preference tuning:** not used. The default is rejection-sampling SFT (train on validated or planner-corrected outputs). DPO is out of scope for this project.
 
 ## 4. Data specification
 
@@ -117,7 +116,6 @@ All metrics are reported overall and per intent slice. The thresholds below are 
 - Error taxonomy from the worst slices.
 - Data round 2 targeting those slices, and SFT v2 (with optional rejection-sampling round).
 - Quantization study (fp16/bf16 vs 8-bit vs 4-bit) on all metrics, especially numeric faithfulness.
-- Optional stretch: one 7-8B run if RAM allows or on rented GPU.
 
 **Checkpoint:**
 
@@ -157,7 +155,7 @@ All metrics are reported overall and per intent slice. The thresholds below are 
 
 ## 8. Risks and mitigations
 
-- **RAM limits:** start at 3B, shorten sequences, and move the 8B run to rented GPU.
+- **RAM limits:** fine-tune only the 3B model, shorten sequences, and train in short chunks with frequent checkpoints.
 - **Thermal throttling:** train in short chunks with frequent checkpoints.
 - **Prompting is already good enough:** that is a valid result. Report it and focus the contribution on the eval harness and monitoring.
 - **Synthetic-data bias:** keep the schema-shifted test set and hand-check a sample of generated examples.
