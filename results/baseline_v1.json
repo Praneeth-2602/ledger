@@ -1,0 +1,14 @@
+{
+  "model": "mlx-community/Qwen2.5-3B-Instruct-4bit",
+  "split": "data/splits/test.jsonl",
+  "n": 30,
+  "metrics": {
+    "n": 30,
+    "schema_validity": 0.0,
+    "tool_selection": 0.1333,
+    "execution_accuracy": 0.0,
+    "numeric_faithfulness": 0.0667,
+    "abstention_f1": 0.2353,
+    "explanation_quality": null
+  }
+}
