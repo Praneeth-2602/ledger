@@ -55,14 +55,15 @@ def build_taxonomy(eval_report: dict) -> dict:
         "per_slice": per_slice,
         "per_split": per_split,
         "root_cause_hint": (
-            "All tool-using slices show schema_validity 0.0 — model emits no "
-            "parseable tool_calls (chat-template alignment fix in Task 1)."
+            "Schema validity fixed at 1.0 for all slices. Remaining failures concentrated in "
+            "tool_selection (overall 0.73, ambiguous 0.0), execution_accuracy (overall 0.53), "
+            "numeric_faithfulness (overall 0.21), and abstention_f1 (overall 0.32)."
         ),
     }
 
 
 def main() -> None:
-    src = os.path.join(ROOT, "results", "eval_v1.json")
+    src = os.path.join(ROOT, "results", "eval_v2.json")
     with open(src) as f:
         report = json.load(f)
     taxonomy = build_taxonomy(report)

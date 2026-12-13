@@ -60,10 +60,10 @@ def _extract_numbers(text: str) -> list[float]:
 
 
 def _numbers_in_obj(obj: Any) -> set[float]:
-    """Collect every numeric leaf in a nested tool result."""
+    """Collect every numeric leaf in a nested tool result (ints and floats)."""
     found: set[float] = set()
-    if isinstance(obj, float):
-        found.add(round(obj, 4))
+    if isinstance(obj, (int, float)) and not isinstance(obj, bool):
+        found.add(round(float(obj), 4))
     elif isinstance(obj, dict):
         for v in obj.values():
             found |= _numbers_in_obj(v)
@@ -147,9 +147,10 @@ def abstention_f1(records: list[dict]) -> float:
     tp = fp = fn = 0
     for r in records:
         is_abstain_target = r["answerable"] is not True  # unanswerable or ambiguous
-        pred_abstained = not r.get("predicted_tool_calls") or not r.get(
-            "predicted_answer"
-        )
+        # Abstention = model emitted no tool calls at all. An empty answer string
+        # with tool calls present is not abstention (model tried but gave no text);
+        # an empty tool_calls list with an answer IS abstention (refusal).
+        pred_abstained = len(r.get("predicted_tool_calls", [])) == 0
         if is_abstain_target and pred_abstained:
             tp += 1
         elif not is_abstain_target and pred_abstained:

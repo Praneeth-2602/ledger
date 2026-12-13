@@ -1,22 +1,20 @@
 {
   "overall": {
-    "schema_validity": 0.0,
-    "tool_selection": 0.144,
-    "execution_accuracy": 0.0,
-    "numeric_faithfulness": 0.048,
-    "abstention_f1": 0.2517482517482518,
+    "schema_validity": 1.0,
+    "tool_selection": 0.732,
+    "execution_accuracy": 0.5317073170731708,
+    "numeric_faithfulness": 0.212,
+    "abstention_f1": 0.32352941176470584,
     "n": 1000
   },
   "per_slice": {
     "single": {
       "n": 311,
-      "schema_validity": 0.0,
-      "tool_selection": 0.0,
-      "execution_accuracy": 0.0,
+      "schema_validity": 1.0,
+      "tool_selection": 1.0,
+      "execution_accuracy": 0.7620578778135049,
       "abstention_f1": 0.0,
       "failure_modes": [
-        "schema_validity_zero: no valid tool_calls emitted",
-        "tool_selection_errors: wrong tool(s) chosen",
         "execution_accuracy_errors: outputs do not match gold",
         "abstention_errors: wrong refusal/clarification"
       ],
@@ -24,12 +22,11 @@
     },
     "multi": {
       "n": 545,
-      "schema_validity": 0.0,
-      "tool_selection": 0.0,
-      "execution_accuracy": 0.0,
+      "schema_validity": 1.0,
+      "tool_selection": 0.7119266055045872,
+      "execution_accuracy": 0.5579964850615114,
       "abstention_f1": 0.0,
       "failure_modes": [
-        "schema_validity_zero: no valid tool_calls emitted",
         "tool_selection_errors: wrong tool(s) chosen",
         "execution_accuracy_errors: outputs do not match gold",
         "abstention_errors: wrong refusal/clarification"
@@ -38,25 +35,27 @@
     },
     "unanswerable": {
       "n": 89,
-      "schema_validity": 0.0,
-      "tool_selection": 1.0,
+      "schema_validity": 1.0,
+      "tool_selection": 0.3707865168539326,
       "execution_accuracy": 0.0,
-      "abstention_f1": 1.0,
+      "abstention_f1": 0.5409836065573771,
       "failure_modes": [
-        "schema_validity_zero: no valid tool_calls emitted",
-        "execution_accuracy_errors: outputs do not match gold"
+        "tool_selection_errors: wrong tool(s) chosen",
+        "execution_accuracy_errors: outputs do not match gold",
+        "abstention_errors: wrong refusal/clarification"
       ],
       "worst_questions": []
     },
     "ambiguous": {
       "n": 55,
-      "schema_validity": 0.0,
-      "tool_selection": 1.0,
+      "schema_validity": 1.0,
+      "tool_selection": 0.0,
       "execution_accuracy": 0.0,
-      "abstention_f1": 1.0,
+      "abstention_f1": 0.0,
       "failure_modes": [
-        "schema_validity_zero: no valid tool_calls emitted",
-        "execution_accuracy_errors: outputs do not match gold"
+        "tool_selection_errors: wrong tool(s) chosen",
+        "execution_accuracy_errors: outputs do not match gold",
+        "abstention_errors: wrong refusal/clarification"
       ],
       "worst_questions": []
     }
@@ -64,16 +63,16 @@
   "per_split": {
     "dev": {
       "n": 500,
-      "schema_validity": 0.0,
-      "tool_selection": 0.156,
-      "execution_accuracy": 0.0
+      "schema_validity": 1.0,
+      "tool_selection": 0.724,
+      "execution_accuracy": 0.5230024213075061
     },
     "test": {
       "n": 500,
-      "schema_validity": 0.0,
-      "tool_selection": 0.132,
-      "execution_accuracy": 0.0
+      "schema_validity": 1.0,
+      "tool_selection": 0.74,
+      "execution_accuracy": 0.5405405405405406
     }
   },
-  "root_cause_hint": "All tool-using slices show schema_validity 0.0 \u2014 model emits no parseable tool_calls (chat-template alignment fix in Task 1)."
+  "root_cause_hint": "Schema validity fixed at 1.0 for all slices. Remaining failures concentrated in tool_selection (overall 0.73, ambiguous 0.0), execution_accuracy (overall 0.53), numeric_faithfulness (overall 0.21), and abstention_f1 (overall 0.32)."
 }
