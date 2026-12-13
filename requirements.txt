@@ -3,6 +3,7 @@
 # MLX accelerator: Apple M5 GPU via Metal (mlx.default_device() = Device(gpu, 0))
 mlx==0.32.5
 mlx-lm==0.32.2
+duckdb==2.0.1
 numpy==2.5.1
 
 # Transitive deps pulled in by mlx-lm (pinned for reproducibility)
@@ -13,3 +14,6 @@ safetensors==0.8.0
 kernels==0.19.1
 mlx-metal==0.32.5
 hf-xet==1.8.2
+
+# Dev / eval
+pytest==9.1.1
