@@ -1,0 +1,109 @@
+{
+  "model": "mlx-community/Qwen2.5-3B-Instruct-4bit",
+  "adapter": "/Users/praneethpalugula/P-drive/Projects/ml/Ledger/adapters/sft_v2",
+  "eval_n_per_split": 50,
+  "splits": [
+    "test",
+    "schema_shifted_test"
+  ],
+  "fp16": {
+    "quant": "fp16",
+    "test": {
+      "n": 50,
+      "schema_validity": 1.0,
+      "tool_selection": 0.7,
+      "execution_accuracy": 0.4835,
+      "numeric_faithfulness": 0.12,
+      "abstention_f1": 0.25,
+      "explanation_quality": null
+    },
+    "schema_shifted_test": {
+      "n": 50,
+      "schema_validity": 1.0,
+      "tool_selection": 0.74,
+      "execution_accuracy": 0.0,
+      "numeric_faithfulness": 0.16,
+      "abstention_f1": 0.6667,
+      "explanation_quality": null
+    },
+    "adapter_size_bytes": 186424027,
+    "elapsed_seconds": 528.4,
+    "numeric_faithfulness": 0.12,
+    "schema_validity": 1.0
+  },
+  "bf16": {
+    "quant": "bf16",
+    "test": {
+      "n": 50,
+      "schema_validity": 1.0,
+      "tool_selection": 0.7,
+      "execution_accuracy": 0.4886,
+      "numeric_faithfulness": 0.14,
+      "abstention_f1": 0.25,
+      "explanation_quality": null
+    },
+    "schema_shifted_test": {
+      "n": 50,
+      "schema_validity": 1.0,
+      "tool_selection": 0.74,
+      "execution_accuracy": 0.0,
+      "numeric_faithfulness": 0.18,
+      "abstention_f1": 0.7273,
+      "explanation_quality": null
+    },
+    "adapter_size_bytes": 186424027,
+    "elapsed_seconds": 524.2,
+    "numeric_faithfulness": 0.14,
+    "schema_validity": 1.0
+  },
+  "8-bit": {
+    "quant": "8-bit",
+    "test": {
+      "n": 50,
+      "schema_validity": 1.0,
+      "tool_selection": 0.7,
+      "execution_accuracy": 0.4835,
+      "numeric_faithfulness": 0.12,
+      "abstention_f1": 0.25,
+      "explanation_quality": null
+    },
+    "schema_shifted_test": {
+      "n": 50,
+      "schema_validity": 1.0,
+      "tool_selection": 0.74,
+      "execution_accuracy": 0.0,
+      "numeric_faithfulness": 0.16,
+      "abstention_f1": 0.6667,
+      "explanation_quality": null
+    },
+    "adapter_size_bytes": 186424027,
+    "elapsed_seconds": 727.4,
+    "numeric_faithfulness": 0.12,
+    "schema_validity": 1.0
+  },
+  "4-bit": {
+    "quant": "4-bit",
+    "test": {
+      "n": 50,
+      "schema_validity": 1.0,
+      "tool_selection": 0.7,
+      "execution_accuracy": 0.4835,
+      "numeric_faithfulness": 0.12,
+      "abstention_f1": 0.25,
+      "explanation_quality": null
+    },
+    "schema_shifted_test": {
+      "n": 50,
+      "schema_validity": 1.0,
+      "tool_selection": 0.74,
+      "execution_accuracy": 0.0,
+      "numeric_faithfulness": 0.16,
+      "abstention_f1": 0.6667,
+      "explanation_quality": null
+    },
+    "adapter_size_bytes": 186424027,
+    "elapsed_seconds": 566.5,
+    "numeric_faithfulness": 0.12,
+    "schema_validity": 1.0
+  }
+}
