@@ -1,38 +1,78 @@
-# Ledger
+# Planner Co-Pilot — Fine-Tuning Project
 
-Fine-tuning a small language model that answers supply planners' questions by calling validated tools over planning data (forecast versions, overrides, promos, inventory) — and explaining the result with numbers that can be traced back to tool output.
+Local-first fine-tuning of Qwen2.5-3B-Instruct-4bit with Apple MLX on a MacBook Air M5 (16 GB). The model answers supply planners' questions by calling validated tools over planning data and explaining results with numbers traced to tool output.
 
-Local-first, trained with Apple MLX on a MacBook Air M5.
+## Install
 
-## What it is
+```bash
+pip install -r requirements.txt
+```
 
-**Ledger** is a fine-tuning project for a "Planner Co-Pilot" model. Given a question like *"Why did next month's forecast for SKU group X drop 12%?"*, the model:
+Requires macOS with Apple Silicon (MLX runs on the M5 GPU via Metal). Python 3.14.
 
-1. Chooses and calls validated tools over planning data (`get_forecast`, `compare_versions`, `get_overrides`, `get_promos`, `get_inventory`, `calc`)
-2. Writes a short explanation in which **every number comes from a tool result**
+## Data build
 
-It's proven with offline evals, then demonstrated with monitoring and drift detection on replayed traffic.
+Build the planning database (DuckDB) from the M5 (Walmart) dataset:
 
-## Status
+```bash
+python3 scripts/build_db.py
+```
 
-Draft v1 (12 Dec 2026). This repo currently holds the fine-tuning spec under `docs/`. Implementation (database build, tool library, eval harness, SFT training, quantization study, monitoring stack) is tracked by the phases in the spec.
+Produces `data/planner.duckdb` with forecast_versions, overrides, promo_events, inventory_positions tables and the six tools (`get_forecast`, `compare_versions`, `get_overrides`, `get_promos`, `get_inventory`, `calc`).
 
-## Spec
+## Eval
 
-The full fine-tuning spec lives in `docs/Planner Co-Pilot Fine-Tuning Spec.md`. It covers:
+Run the section-5 eval on dev + test with the SFT v2 adapter:
 
-- **Goal & scope** — in scope: synthetic planning database (from the public M5/Walmart dataset), tool library, question generator, eval harness, MLX LoRA/QLoRA SFT, quantization study, local monitoring stack, written report. Out of scope: real customer data, production deployment, ERP integration, multi-turn memory, UI beyond CLI and dashboard.
-- **Hardware & stack** — MacBook Air M5 (16 GB base; memory is the limit), `mlx-lm` LoRA/QLoRA, DuckDB, statsforecast / LightGBM, Python, pytest, Streamlit or Grafana.
-- **Data spec** — derived tables (`forecast_versions`, `overrides`, `promo_events`, `inventory_positions`), six typed tools, ~25 intents, train/dev/test/schema-shifted splits.
-- **Eval spec** — schema validity (≥98%), tool selection (≥95%), execution accuracy (≥85%), numeric faithfulness (≥98%), abstention F1 (≥0.85), explanation quality, schema-shift robustness (≥70%).
-- **Phases & checkpoints** — Phase 0 environment/feasibility → Phase 1 data/tools/harness/baselines → Phase 2 dataset/SFT v1 → Phase 3 error analysis/SFT v2/quantization → Phase 4 monitoring/drift demo/write-up.
-- **Monitoring** — interaction event logger, dashboards, alert rules (grounding failures >2%, validity <97%, fallback-rate doubling, sustained drift), shadow-mode then canary rollout simulation.
-- **Risks & mitigations** — RAM limits, thermal throttling, synthetic-data bias, judge unreliability.
+```bash
+python3 scripts/eval_v1.py --adapter adapters/sft_v2 --out results/eval.json
+```
 
-## Reproducing
+Runs single-turn (generate → execute → answer) on all 1000 examples and writes `results/eval.json` with schema validity, tool selection, execution accuracy, numeric faithfulness, and abstention F1 — overall, per slice, and per split.
 
-A clean-clone reproduction path (data build, eval, demo from documented commands) is a Phase 4 checkpoint and will be added here as implementation progresses.
+Add `--two-turn` for generate → execute → answer loop (tool calls first, answer from real tool outputs).
 
-## License
+## Drift replay
 
-To be determined.
+Stream the schema-shifted test set through the system and compare against the frozen test split:
+
+```bash
+python3 scripts/drift_replay.py
+```
+
+Writes `results/drift_replay.json` with per-slice metrics on `schema_shifted_test.jsonl` vs `test.jsonl`, including execution accuracy on the shifted set (section-5 target ≥70%).
+
+## Demo
+
+5-minute end-to-end demo: generate → execute → answer on 5 dev questions:
+
+```bash
+python3 tools/demo.py
+```
+
+Prints question → predicted tool calls → tool output → answer for each question, plus summary metrics.
+
+## Results
+
+| File | Contents |
+|------|----------|
+| `results/eval_v4.json` | SFT v2 single-turn eval (accepted checkpoint, n=1000) |
+| `results/eval_v5.json` | Two-turn eval comparison (n=1000) |
+| `results/drift_replay.json` | Schema-shifted vs frozen test comparison |
+| `results/error_taxonomy.json` | Per-slice failure analysis |
+| `results/quant_study.json` | fp16/bf16/8-bit/4-bit quantization study |
+| `results/filter_report.json` | Training set filter report |
+| `data/events.jsonl` | Interaction event log (spec section 7) |
+
+## Section-5 targets (test)
+
+| Metric | Target | SFT v2 (v4) |
+|--------|--------|-------------|
+| Schema validity | ≥98% | 1.000 ✓ |
+| Tool selection | ≥95% | 0.950 ✓ |
+| Execution accuracy | ≥85% | 0.814 |
+| Numeric faithfulness | ≥98% | 0.413 |
+| Abstention F1 | ≥0.85 | 0.852 ✓ |
+| Schema-shift execution | ≥70% | see drift_replay.json |
+
+Numeric faithfulness (0.413) is the structural gap — single-turn models must predict unobservable decimals blind. Closing it requires two-turn training from scratch, not more iterations.
