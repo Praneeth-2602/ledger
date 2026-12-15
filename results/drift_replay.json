@@ -1,0 +1,18 @@
+{
+  "frozen_test": {
+    "schema_validity": 1.0,
+    "tool_selection": 0.952,
+    "execution_accuracy": 0.8106936416184971,
+    "numeric_faithfulness": 0.416,
+    "abstention_f1": 0.846153846153846,
+    "n": 500
+  },
+  "schema_shifted": {
+    "schema_validity": 1.0,
+    "tool_selection": 0.9433333333333334,
+    "execution_accuracy": 0.0,
+    "numeric_faithfulness": 0.38,
+    "abstention_f1": 0.8617886178861789,
+    "n": 300
+  }
+}
