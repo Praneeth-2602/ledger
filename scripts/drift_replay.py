@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Drift replay: single-turn eval on schema-shifted set vs frozen test.
 
-Streams data/splits/schema_shifted_test.jsonl and data/splits/test.jsonl
-through the existing eval harness (load model + adapters/sft_v2, generate,
-execute, compute section-5 metrics) and writes results/drift_replay.json.
+STREAM mode: processes the first 300 frozen-test requests, then the 300
+schema-shifted requests, as a single stream of 600 events. Computes
+aggregate metrics per split (for results/drift_replay.json) and per-window
+metrics + rolling-window alerts (for results/drift_alert_timeline.json).
 
 Usage:
     python3 scripts/drift_replay.py
@@ -14,6 +15,7 @@ import importlib.util
 import json
 import os
 import sys
+import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "src"))
@@ -36,9 +38,16 @@ from planner.eval import (  # noqa: E402
 )
 from planner.schemas import TOOL_SCHEMAS  # noqa: E402
 from planner.tools import TOOL_FUNCS, connect  # noqa: E402
+from planner.dashboard import compute_metrics, stream_alerts, first_alert_index  # noqa: E402
+from planner.monitor import schema_fingerprint  # noqa: E402
 
 MODEL = "mlx-community/Qwen2.5-3B-Instruct-4bit"
 ADAPTER_DIR = os.path.join(ROOT, "adapters", "sft_v2")
+
+STREAM_FROZEN_N = 300  # first N frozen-test requests in the stream
+STREAM_SHIFTED_N = 300  # all shifted requests in the stream
+WINDOW_SIZE = 200
+MIN_WINDOW = 50
 
 SYSTEM_PROMPT = (
     "You are a meticulous supply-planning assistant. Answer each question "
@@ -78,9 +87,8 @@ def _metrics(rs):
     }
 
 
-def _run_split(model, tokenizer, conn, system, split_name, src_path):
-    with open(src_path) as f:
-        examples = [json.loads(l) for l in f]
+def _run_examples(model, tokenizer, conn, system, examples, split_name):
+    """Run single-turn eval on a list of examples, returning per-example records."""
     records = []
     for ex in examples:
         question = ex["question"]
@@ -96,6 +104,19 @@ def _run_split(model, tokenizer, conn, system, split_name, src_path):
 
         gold_calls = ex.get("gold_tool_calls") or []
         gold_outputs = _execute(conn, gold_calls)
+
+        # Detect tool execution errors and empty results for event-log fields
+        tool_exec_errors = []
+        empty_result = False
+        unknown_identifier = False
+        for out in pred_outputs:
+            if isinstance(out, dict) and "error" in out:
+                tool_exec_errors.append(out.get("error", "exception"))
+            if isinstance(out, dict) and out.get("n", 1) == 0:
+                empty_result = True
+            if isinstance(out, dict) and out.get("found") is False:
+                unknown_identifier = True
+
         records.append({
             "question": question,
             "intent_id": ex["intent_id"],
@@ -107,8 +128,19 @@ def _run_split(model, tokenizer, conn, system, split_name, src_path):
             "predicted_answer": pred_answer,
             "gold_tool_calls": gold_calls,
             "gold_tool_outputs": gold_outputs,
+            # Step-2 drift event fields
+            "tool_exec_errors": tool_exec_errors,
+            "empty_result": empty_result,
+            "unknown_identifier": unknown_identifier,
+            "schema_fingerprint": schema_fingerprint(conn),
+            "grounding_check_result": True,  # placeholder; computed by planner.eval
+            "schema_valid": True,  # placeholder; computed by planner.eval
+            "execution_ok": not bool(tool_exec_errors),
+            "fallback_used": False,
+            "latency_ms": 0,
+            "tokens": 0,
         })
-    return _metrics(records)
+    return records
 
 
 def main():
@@ -117,15 +149,30 @@ def main():
 
     system = SYSTEM_PROMPT.format(tools=json.dumps(TOOL_SCHEMAS, indent=2))
 
+    # ---- Load splits ----
+    with open(os.path.join(ROOT, "data", "splits", "test.jsonl")) as f:
+        frozen_all = [json.loads(l) for l in f]
+    with open(os.path.join(ROOT, "data", "splits", "schema_shifted_test.jsonl")) as f:
+        shifted_all = [json.loads(l) for l in f]
+
+    # Stream: first STREAM_FROZEN_N frozen-test, then all shifted
+    frozen_stream = frozen_all[:STREAM_FROZEN_N]
+    shifted_stream = shifted_all[:STREAM_SHIFTED_N]
+
+    print(f"Running stream: {len(frozen_stream)} frozen + {len(shifted_stream)} shifted = {len(frozen_stream) + len(shifted_stream)} events")
+
+    # ---- Run stream ----
+    stream_records = []
+    stream_records.extend(_run_examples(model, tokenizer, conn, system, frozen_stream, "test"))
+    stream_records.extend(_run_examples(model, tokenizer, conn, system, shifted_stream, "schema_shifted"))
+
+    # ---- Aggregate metrics per split (backward compatibility) ----
+    frozen_records = [r for r in stream_records if r["split"] == "test"]
+    shifted_records = [r for r in stream_records if r["split"] == "schema_shifted"]
+
     result = {
-        "frozen_test": _run_split(
-            model, tokenizer, conn, system, "test",
-            os.path.join(ROOT, "data", "splits", "test.jsonl"),
-        ),
-        "schema_shifted": _run_split(
-            model, tokenizer, conn, system, "schema_shifted",
-            os.path.join(ROOT, "data", "splits", "schema_shifted_test.jsonl"),
-        ),
+        "frozen_test": _metrics(frozen_records),
+        "schema_shifted": _metrics(shifted_records),
     }
 
     out = os.path.join(ROOT, "results", "drift_replay.json")
@@ -134,6 +181,77 @@ def main():
         json.dump(result, f, indent=2)
     print(json.dumps(result, indent=2))
     print(f"Drift replay -> {out}")
+
+    # ---- Per-window metrics + rolling-window alerts (drift detection) ----
+    # Build baseline metrics from the first window of frozen-test data.
+    baseline_events = stream_records[:WINDOW_SIZE]
+    baseline_metrics = compute_metrics(baseline_events)
+
+    alerts = stream_alerts(
+        stream_records, baseline_metrics,
+        window_size=WINDOW_SIZE, min_size=MIN_WINDOW, cooldown_windows=1,
+    )
+
+    # Per-window metrics
+    windows = []
+    n = len(stream_records)
+    for start in range(0, n - WINDOW_SIZE + 1, WINDOW_SIZE):
+        window = stream_records[start:start + WINDOW_SIZE]
+        windows.append({
+            "window_start": start,
+            "window_end": start + len(window) - 1,
+            "n": len(window),
+            "metrics": compute_metrics(window),
+        })
+    # Handle trailing partial window
+    if n % WINDOW_SIZE != 0:
+        start = (n // WINDOW_SIZE) * WINDOW_SIZE
+        window = stream_records[start:]
+        windows.append({
+            "window_start": start,
+            "window_end": n - 1,
+            "n": len(window),
+            "metrics": compute_metrics(window),
+        })
+
+    # Alert first-fire index per alert name
+    alert_first_fire = {}
+    for alert_name in ("exec_error", "empty_result", "grounding_failures", "schema_validity", "fallback_rate"):
+        idx = first_alert_index(alerts, alert_name)
+        alert_first_fire[alert_name] = idx
+
+    # Time-to-detect: request index where exec_error first fires after drift starts
+    drift_start = STREAM_FROZEN_N  # shifted requests begin at index 300
+    exec_error_idx = alert_first_fire.get("exec_error")
+    time_to_detect = None
+    if exec_error_idx is not None and exec_error_idx >= drift_start:
+        time_to_detect = exec_error_idx - drift_start
+
+    timeline = {
+        "stream_n": n,
+        "frozen_n": STREAM_FROZEN_N,
+        "shifted_n": STREAM_SHIFTED_N,
+        "window_size": WINDOW_SIZE,
+        "min_window": MIN_WINDOW,
+        "drift_start_index": drift_start,
+        "baseline_metrics": baseline_metrics,
+        "windows": windows,
+        "alerts": alerts,
+        "alert_first_fire": alert_first_fire,
+        "time_to_detect_requests": time_to_detect,
+        "generated_at": time.time(),
+    }
+
+    tl_out = os.path.join(ROOT, "results", "drift_alert_timeline.json")
+    with open(tl_out, "w") as f:
+        json.dump(timeline, f, indent=2, default=str)
+    print(f"\nDrift alert timeline -> {tl_out}")
+    print(f"Alerts fired: {[a['name'] for a in alerts]}")
+    print(f"Alert first-fire: {alert_first_fire}")
+    if time_to_detect is not None:
+        print(f"Time-to-detect (exec_error after drift): {time_to_detect} requests")
+    else:
+        print("exec_error alert did not fire after drift start")
 
 
 if __name__ == "__main__":
