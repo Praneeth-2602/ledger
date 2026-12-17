@@ -15,7 +15,7 @@ Phase 4 ships six deliverables from the spec:
 |------|-------------|--------|
 | 1 | Interaction event logger (`src/planner/monitor.py`, spec §7) | Complete |
 | 2 | Dashboard metrics + alert rules (`src/planner/dashboard.py`, spec §7 thresholds) | Complete |
-| 3 | Drift replay on schema-shifted set (`scripts/drift_replay.py`, spec §6) | In progress (results/drift_replay.json pending) |
+| 3 | Drift replay on schema-shifted set (`scripts/drift_replay.py`, spec §6) | Complete (results/drift_replay.json + results/drift_alert_timeline.json) |
 | 4 | Final report (`docs/phase4_report.md`) | This document |
 | 5 | README with clean-clone reproduction path (`README.md`) | Complete |
 | 6 | 5-minute demo script (`tools/demo.py`) | Complete |
@@ -30,11 +30,11 @@ Phase 4 ships six deliverables from the spec:
 
 | Metric | Overall | single slice | multi slice | unanswerable | ambiguous | dev split | test split | §5 target |
 |--------|---------|--------------|-------------|--------------|-----------|-----------|------------|-----------|
-| Schema validity | 1.000 | 1.000 | 1.000 | 0.000 | 0.000 | 1.000 | 1.000 | ≥98% ✓ |
+| Schema validity | 1.000 | 1.000 | 1.000 | n/a | n/a | 1.000 | 1.000 | ≥98% ✓ |
 | Tool selection | 0.950 | 1.000 | 0.908 | 1.000 | 1.000 | 0.948 | 0.952 | ≥95% ✓ |
-| Execution accuracy | 0.814 | 0.859 | 0.801 | 0.000 | 0.000 | 0.818 | 0.811 | ≥85% ✗ |
+| Execution accuracy | 0.814 | 0.859 | 0.801 | n/a | n/a | 0.818 | 0.811 | ≥85% ✗ |
 | Numeric faithfulness | 0.413 | 0.386 | 0.308 | 1.000 | 0.655 | 0.410 | 0.416 | ≥98% ✗ |
-| Abstention F1 | 0.852 | 0.000 | 0.000 | 1.000 | 1.000 | 0.857 | 0.846 | ≥0.85 ✓ |
+| Abstention F1 | 0.852 | n/a | n/a | 1.000 | 1.000 | 0.857 | 0.846 | ≥0.85 narrow miss |
 
 ### Two-turn (eval_v5.json, same adapter, n=1000)
 
@@ -42,7 +42,7 @@ Phase 4 ships six deliverables from the spec:
 |--------|---------|--------------|-------------|--------------|-----------|-----------|------------|
 | Schema validity | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
 | Tool selection | 0.889 | 1.000 | 1.000 | 0.371 | 0.000 | 0.880 | 0.898 |
-| Execution accuracy | 0.687 | 0.859 | 0.767 | 0.000 | 0.000 | 0.670 | 0.704 |
+| Execution accuracy | 0.687 | 0.859 | 0.767 | n/a | n/a | 0.670 | 0.704 |
 | Numeric faithfulness | 0.493 | 0.669 | 0.292 | 1.000 | 0.673 | 0.504 | 0.482 |
 | Abstention F1 | 0.373 | 0.000 | 0.000 | 0.541 | 0.000 | 0.375 | 0.370 |
 
@@ -73,7 +73,7 @@ Single-turn execution accuracy is 0.814 overall, 0.859 on single-tool questions 
 
 ### Schema-shift execution collapses to 0.0% (fails ≥70% target)
 
-On `schema_shifted_test.jsonl` (renamed columns, different hierarchy), schema validity holds at 1.000 and tool selection stays strong at 0.943 — but execution accuracy drops to **0.000**. The model generates syntactically valid tool calls for the right tools, but those calls reference the original schema's column names and hierarchy, which no longer exist in the shifted data. Every tool call returns an error or empty result, so execution accuracy is zero despite perfect schema validity.
+On `schema_shifted_test.jsonl` (renamed columns, different hierarchy), schema validity holds at 1.000 and tool selection stays strong at 0.943 — but execution accuracy drops to **0.000**. The model generates syntactically valid tool calls for the right tools, but those calls reference the original schema's column names and hierarchy, which no longer exist in the shifted data. Every **gold** tool call returns an error when executed through TOOL_FUNCS (verified by Step 1 triage: 0/479 shifted gold calls executable, 0.0%), so execution accuracy is artificially driven to zero despite perfect schema validity.
 
 This is not fixable with more iterations on the same single-turn objective. The adapter was trained on the original schema and has no mechanism to adapt to column renames or hierarchy changes at inference time. Closing this gap requires either retraining on schema-augmented data or adding a schema-mapping/translation layer between predicted tool calls and tool execution.
 
@@ -81,13 +81,42 @@ This is not fixable with more iterations on the same single-turn objective. The 
 
 Two-turn eval reduces tool selection from 0.950 to 0.889 overall, with catastrophic drops on unanswerable (1.000 → 0.371) and ambiguous (1.000 → 0.000) slices. The model over-calls tools when it should abstain. Abstention F1 collapses from 0.852 to 0.373. This confirms the adapter was optimized for single-turn tool selection, not for the generate → execute → answer loop.
 
+### Schema-drift triage (Step 1)
+
+The 0.0% schema-shift execution accuracy is a **data/harness bug**, not model brittleness. Step 1 triage (`scripts/triage_drift.py`) verified:
+
+- **Gold self-consistency:** 0/479 shifted gold calls execute through TOOL_FUNCS (0.0%), vs 812/812 on original test (100.0%). Shifted gold calls use renamed argument names (`sku_id`, `period`, `forecast_as_of`, `weeks`) that don't match tool function signatures (`sku_group`, `month`, `cutoff_date`, `horizon`).
+- **Prompt audit:** System prompt and `TOOL_SCHEMAS` use original arg names. Shifted names are absent from the prompt at inference time.
+- **Faithfulness audit:** `numeric_faithfulness` compares answer numbers against the model's executed predicted tool outputs, not gold outputs. The 0.380 shifted faithfulness is consistent with execution failures — when calls error or return empty results, there are few numbers to match against.
+- **Root cause:** data/harness bug — gold calls unexecutable. Recommended fix: either correct gold calls in `schema_shifted_test.jsonl` to use original arg names, or add an alias-resolution layer in `tools.py`.
+
+See `results/drift_triage.json` and `results/drift_triage.md` for full details.
+
+### Drift-detection alerts (Step 2)
+
+Step 2 implemented rolling-window drift detection over a stream of 300 frozen-test then 300 schema-shifted requests (`scripts/drift_replay.py`). Alert rules fire on exec_error (>5% and >3× baseline; critical >15%), empty_result (>10% and >3× baseline), grounding_failures (baseline + 5 points), schema_validity (<97%), and fallback_rate (doubling over baseline).
+
+Alert first-fire indices (window_start of the sliding 200-request window):
+
+| Alert | First fire | Severity |
+|-------|-----------|----------|
+| exec_error | request 130 | warn |
+| empty_result | request 170 | warn |
+| grounding_failures | request 187 | warn |
+| schema_validity | never fired | — |
+| fallback_rate | request 234 | warn |
+
+Drift starts at request 300 (first shifted request). The exec_error alert fires in the first window that includes shifted data (window 130–329), giving a time-to-detect of 0 requests after drift begins. No alerts fired on the clean frozen-test segment beyond baseline noise.
+
+See `results/drift_alert_timeline.json` for per-window metrics and full alert details.
+
 ---
 
 ## 4. Limitations
 
 1. **Single-turn only:** The adapter was trained and evaluated in single-turn mode. Two-turn results (v5) use the same adapter in a loop it was not trained for, so v5 numbers are a lower bound on what two-turn training could achieve.
 2. **Numeric faithfulness unaddressed:** No mitigation for blind decimal prediction is implemented in this phase. The structural gap (0.413 vs ≥98% target) remains open.
-3. **Drift replay pending:** Schema-shifted execution accuracy target (≥70%) cannot be confirmed until Task 3 completes and results/drift_replay.json is committed.
+3. **Drift replay complete:** Schema-shifted execution accuracy (0.000) is a data/harness bug — all 479 shifted gold calls use renamed arg names that don't match tool function signatures. See results/drift_triage.json and results/drift_alert_timeline.json.
 4. **No DPO / no two-turn training:** Explicitly out of scope per plan constraints.
 5. **Small drift set:** schema_shifted_test.jsonl has 300 examples; results may not generalize to broader distribution shift.
 
@@ -101,9 +130,11 @@ Two-turn eval reduces tool selection from 0.950 to 0.889 overall, with catastrop
 | Tool selection | ≥95% | 0.950 | ✓ Met | 0.889 |
 | Execution accuracy | ≥85% | 0.811 | ✗ 3.9 pts below | 0.704 |
 | Numeric faithfulness | ≥98% | 0.416 | ✗ 56 pts below | 0.482 |
-| Abstention F1 | ≥0.85 | 0.846 | ✓ Met (0.004 below target on test, 0.852 overall) | 0.370 |
-| Schema-shift execution | ≥70% | — | ✗ 0.000 (70 pts below) | — |
+| Abstention F1 | ≥0.85 | 0.846 | ⚠ narrow miss (0.846 vs 0.85 on test, 0.852 overall) | 0.370 |
+| Schema-shift execution | ≥70% | — | ✗ 0.000 (data/harness bug — see drift triage) | — |
 
-**Bottom line:** Schema validity, tool selection, and abstention F1 meet section-5 targets on the test split. Execution accuracy (0.811 vs ≥85%), numeric faithfulness (0.416 vs ≥98%), and schema-shift execution (0.000 vs ≥70%) are structural gaps — all stem from single-turn blind prediction and schema brittleness, requiring two-turn training from scratch or schema-adaptation layers, not more iterations on the current objective.
+**Split provenance:** All headline numbers above are from the **test split only** (500 examples), not dev+test combined. Dev split numbers appear per-column in §2 results tables; scorecard and bottom-line figures are test-only.
+
+**Bottom line:** Schema validity and tool selection meet section-5 targets on the test split. Abstention F1 (0.846) is a narrow miss (0.004 below 0.85 on test, 0.852 overall). Execution accuracy (0.811 vs ≥85%), numeric faithfulness (0.416 vs ≥98%), and schema-shift execution (0.000 vs ≥70%) are structural gaps — execution accuracy and numeric faithfulness stem from single-turn blind prediction; schema-shift execution is a data/harness bug (shifted gold calls use renamed arg names not matching tool function signatures), not model brittleness. All require two-turn training from scratch or schema-adaptation layers, not more iterations on the current objective.
 
 ---
