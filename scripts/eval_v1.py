@@ -164,7 +164,26 @@ def main() -> None:
     parser.add_argument(
         "--two-turn",
         action="store_true",
-        help="Use generate -> execute -> answer loop (tool calls first, then answer from tool outputs).",
+        default=True,
+        help="Use generate -> execute -> answer loop (tool calls first, then answer from tool outputs). Default: enabled.",
+    )
+    parser.add_argument(
+        "--no-two-turn",
+        action="store_false",
+        dest="two_turn",
+        help="Use single-turn mode (tool_calls + answer in one generation).",
+    )
+    parser.add_argument(
+        "--decision-gate",
+        action="store_true",
+        default=True,
+        help="Abort with non-zero exit if numeric_faithfulness < 0.9 (spec section 4 decision gate). Default: enabled.",
+    )
+    parser.add_argument(
+        "--no-decision-gate",
+        action="store_false",
+        dest="decision_gate",
+        help="Disable the numeric-faithfulness decision gate.",
     )
     parser.add_argument(
         "--split",
@@ -268,6 +287,18 @@ def main() -> None:
         json.dump(report, f, indent=2, default=str)
     print(json.dumps(report, indent=2))
     print(f"Eval report -> {out}")
+
+    # Decision gate: abort if numeric faithfulness below spec threshold.
+    if args.decision_gate:
+        nf = overall.get("numeric_faithfulness", 0.0)
+        if nf < 0.9:
+            print(
+                f"DECISION GATE FAILED: numeric_faithfulness {nf:.4f} < 0.9 threshold. "
+                f"Aborting.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(f"Decision gate passed: numeric_faithfulness {nf:.4f} >= 0.9")
 
 
 if __name__ == "__main__":

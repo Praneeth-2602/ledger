@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Phase 4 Step 4: SFT v3 -- LoRA fine-tune Qwen2.5-3B-Instruct-4bit on round-3 data.
 
-Mirrors train_sft_v2.py but uses data/sft/train_v3.jsonl as the training set.
+Trains on data/sft/train_v3.jsonl (chat format with tool messages:
+[user] → [assistant tool_call] → [tool result] → [assistant answer]).
 mlx-lm expects train.jsonl/valid.jsonl in the --data directory, so we stage a
 v3 directory with symlinks to the round-3 files.
 

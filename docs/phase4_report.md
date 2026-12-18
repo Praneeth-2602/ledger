@@ -46,6 +46,20 @@ Phase 4 ships six deliverables from the spec:
 | Numeric faithfulness | 0.493 | 0.669 | 0.292 | 1.000 | 0.673 | 0.504 | 0.482 |
 | Abstention F1 | 0.373 | 0.000 | 0.000 | 0.541 | 0.000 | 0.375 | 0.370 |
 
+### SFT v3 two-turn (eval_v3.json, n=1000)
+
+| Metric | Overall | single slice | multi slice | unanswerable | ambiguous | dev split | test split | §5 target |
+|--------|---------|--------------|-------------|--------------|-----------|-----------|-----------|------------|
+| Schema validity | 0.086 | 0.260 | 0.000 | 0.000 | 0.000 | 0.072 | 0.100 | ≥98% ✗ |
+| Tool selection | 0.454 | 1.000 | 0.152 | 0.371 | 0.491 | 0.468 | 0.440 | ≥95% ✗ |
+| Execution accuracy | 0.070 | 0.212 | 0.000 | 0.000 | 0.000 | 0.062 | 0.079 | ≥85% ✗ |
+| Numeric faithfulness | 0.680 | 0.685 | 0.644 | 1.000 | 0.491 | 0.654 | 0.706 | ≥98% ✗ |
+| Abstention F1 | 0.588 | 0.000 | 0.000 | 0.541 | 0.659 | 0.542 | 0.639 | ≥0.85 ✗ |
+
+**Decision gate:** numeric_faithfulness 0.680 < 0.9 → FAILED (exit code 1). `results/eval_v3.json` written before abort.
+
+**SFT v3 vs SFT v2 two-turn:** numeric_faithfulness improved (0.680 vs 0.493) but schema validity collapsed (0.086 vs 1.000), tool selection regressed (0.454 vs 0.889), and execution accuracy collapsed (0.070 vs 0.687). The v3 adapter was trained on chat-format tool-message data ([user] → [assistant tool_call] → [tool result] → [assistant answer]) but evaluated in two-turn mode with turn-1/tool-calls-only system prompting — a format mismatch that degraded schema validity and tool selection. Numeric faithfulness improved because two-turn execution feeds real tool outputs into the answer, but the model rarely emits valid tool calls to execute.
+
 ### Drift replay (results/drift_replay.json)
 
 | Metric | schema_shifted | frozen_test | Δ | §5 target (≥70% shifted) |
@@ -119,6 +133,7 @@ See `results/drift_alert_timeline.json` for per-window metrics and full alert de
 3. **Drift replay complete:** Schema-shifted execution accuracy (0.000) is a data/harness bug — all 479 shifted gold calls use renamed arg names that don't match tool function signatures. See results/drift_triage.json and results/drift_alert_timeline.json.
 4. **No DPO / no two-turn training:** Explicitly out of scope per plan constraints.
 5. **Small drift set:** schema_shifted_test.jsonl has 300 examples; results may not generalize to broader distribution shift.
+6. **SFT v3 training/eval format mismatch:** The v3 adapter was trained on chat-format tool messages ([user] → [assistant tool_call] → [tool result] → [assistant answer]) but evaluated in two-turn mode with tool-calls-only turn-1 prompting. Schema validity collapsed to 0.086 (vs 1.000 for v2 two-turn), tool selection to 0.454 (vs 0.889), execution accuracy to 0.070 (vs 0.687); only numeric faithfulness improved (0.680 vs 0.493). The decision gate (nf ≥ 0.9) still failed at 0.680. v3 results are not comparable to v2 until training and eval formats match.
 
 ---
 
@@ -132,6 +147,8 @@ See `results/drift_alert_timeline.json` for per-window metrics and full alert de
 | Numeric faithfulness | ≥98% | 0.416 | ✗ 56 pts below | 0.482 |
 | Abstention F1 | ≥0.85 | 0.846 | ⚠ narrow miss (0.846 vs 0.85 on test, 0.852 overall) | 0.370 |
 | Schema-shift execution | ≥70% | — | ✗ 0.000 (data/harness bug — see drift triage) | — |
+
+**SFT v3 two-turn (test split, eval_v3.json):** schema validity 0.100, tool selection 0.440, execution accuracy 0.079, numeric faithfulness 0.706, abstention F1 0.639. Decision gate failed (nf 0.680 < 0.9). Numeric faithfulness improved vs v2 two-turn on test (0.706 vs 0.482) but all other metrics regressed due to a training/eval format mismatch (chat-format tool messages in training vs tool-calls-only turn-1 prompting at eval), which collapsed schema validity to 0.100.
 
 **Split provenance:** All headline numbers above are from the **test split only** (500 examples), not dev+test combined. Dev split numbers appear per-column in §2 results tables; scorecard and bottom-line figures are test-only.
 

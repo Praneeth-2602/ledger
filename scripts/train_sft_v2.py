@@ -25,6 +25,8 @@ import subprocess
 import sys
 import time
 
+import yaml
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 MODEL = "mlx-community/Qwen2.5-3B-Instruct-4bit"
@@ -47,6 +49,43 @@ def _stage_v2_data() -> None:
             os.symlink(os.path.relpath(target, V2_DATA_DIR), link)
 
 
+def _resolve_resume() -> str | None:
+    """Determine whether to resume from an existing adapter.
+
+    If adapters.safetensors exists but its LoRA rank doesn't match the
+    YAML config rank, delete it and start fresh. mlx-lm cannot change
+    LoRA rank mid-run, so resuming would silently train rank-8 tensors
+    while advertising rank 16, producing an adapter that can't be loaded
+    for evaluation.
+    """
+    if not os.path.exists(ADAPTER_FILE):
+        return None
+
+    # Read target rank from YAML config
+    with open(YAML_CONFIG_PATH) as f:
+        yaml_config = yaml.safe_load(f)
+    target_rank = yaml_config.get("lora_parameters", {}).get("rank")
+
+    # Read existing adapter's declared rank
+    config_path = os.path.join(ADAPTER_DIR, "adapter_config.json")
+    existing_rank = None
+    if os.path.exists(config_path):
+        with open(config_path) as f:
+            adapter_config = json.load(f)
+        existing_rank = adapter_config.get("lora_parameters", {}).get("rank")
+
+    if existing_rank == target_rank:
+        return ADAPTER_FILE
+
+    # Rank mismatch — remove stale adapter and start fresh
+    print(
+        f"WARNING: existing adapter rank ({existing_rank}) != target rank ({target_rank}); "
+        f"removing {ADAPTER_FILE} and starting fresh"
+    )
+    os.remove(ADAPTER_FILE)
+    return None
+
+
 def _build_cmd(resume: str | None) -> list[str]:
     cmd = [
         sys.executable, "-m", "mlx_lm.lora",
@@ -56,7 +95,7 @@ def _build_cmd(resume: str | None) -> list[str]:
         "--batch-size", "1",
         "--grad-accumulation-steps", "4",
         "--grad-checkpoint",
-        "--iters", "600",
+        "--iters", "800",
         "--learning-rate", "1e-5",
         "--max-seq-length", "2048",
         "--steps-per-report", "10",
@@ -75,7 +114,7 @@ def _build_cmd(resume: str | None) -> list[str]:
 def _build_config(resume: str | None) -> dict:
     return {
         "model": MODEL,
-        "iters": 600,
+        "iters": 800,
         "batch_size": 1,
         "grad_accumulation_steps": 4,
         "grad_checkpoint": True,
@@ -93,7 +132,7 @@ def main() -> None:
     os.makedirs(ADAPTER_DIR, exist_ok=True)
     os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
 
-    resume = ADAPTER_FILE if os.path.exists(ADAPTER_FILE) else None
+    resume = _resolve_resume()
 
     cmd = _build_cmd(resume)
     config = _build_config(resume)

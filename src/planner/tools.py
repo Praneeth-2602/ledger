@@ -213,6 +213,84 @@ def calc(conn, expression: str) -> dict[str, Any]:
     return {"tool": "calc", "expression": expression, "result": _round(result)}
 
 
+# ------------------------------------------------------------------ alias resolution
+# Alias map for schema-shift resilience: maps renamed/shifted argument names
+# to the real tool parameter names. Shifted test data uses names like
+# sku_id, period, forecast_as_of, weeks, as_of_a, as_of_b, as_of_date, expr.
+ARG_ALIASES: dict[str, dict[str, str]] = {
+    "get_forecast": {
+        "sku_id": "sku_group",
+        "sku": "sku_group",
+        "cutoff": "cutoff_date",
+        "date": "cutoff_date",
+        "forecast_as_of": "cutoff_date",
+        "weeks": "horizon",
+    },
+    "compare_versions": {
+        "sku_id": "sku_group",
+        "sku": "sku_group",
+        "as_of_a": "cutoff_a",
+        "as_of_b": "cutoff_b",
+        "start_date": "cutoff_a",
+        "end_date": "cutoff_b",
+        "weeks": "horizon",
+    },
+    "get_overrides": {
+        "sku_id": "sku_group",
+        "sku": "sku_group",
+        "period": "month",
+    },
+    "get_promos": {
+        "sku_id": "sku_group",
+        "sku": "sku_group",
+        "period": "month",
+    },
+    "get_inventory": {
+        "sku_id": "sku_group",
+        "sku": "sku_group",
+        "as_of_date": "date",
+    },
+    "calc": {
+        "expr": "expression",
+        "formula": "expression",
+    },
+}
+
+
+def resolve_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Resolve alias argument names to real tool parameter names.
+
+    Unknown aliases pass through unchanged. Extra args that don't match any
+    real parameter are dropped (tools use ``additionalProperties: False``).
+    """
+    aliases = ARG_ALIASES.get(tool_name, {})
+    schema = schemas.TOOL_SCHEMAS.get(tool_name, {})
+    real_props = set(schema.get("parameters", {}).get("properties", {}))
+    resolved: dict[str, Any] = {}
+    for k, v in args.items():
+        real_key = aliases.get(k, k)
+        if real_key in real_props:
+            resolved[real_key] = v
+    return resolved
+
+
+def call_with_alias_resolution(tool_name: str, conn, **args) -> dict[str, Any]:
+    """Call a tool function with alias-resolved arguments.
+
+    Resolves shifted/renamed argument names (e.g. ``sku_id`` → ``sku_group``)
+    before dispatching to the actual tool implementation. Returns the tool's
+    result dict, or an error dict if resolution or execution fails.
+    """
+    func = TOOL_FUNCS.get(tool_name)
+    if func is None:
+        return {"tool": tool_name, "error": f"unknown tool: {tool_name}"}
+    try:
+        resolved = resolve_args(tool_name, args)
+        return func(conn, **resolved)
+    except Exception as exc:  # noqa: BLE001
+        return {"tool": tool_name, "error": str(exc)}
+
+
 # Name -> callable, used by the eval harness to dispatch model-produced calls.
 TOOL_FUNCS: dict[str, Any] = {
     "get_forecast": get_forecast,
@@ -233,4 +311,7 @@ __all__ = [
     "calc",
     "TOOL_FUNCS",
     "DEFAULT_DB",
+    "ARG_ALIASES",
+    "resolve_args",
+    "call_with_alias_resolution",
 ]
