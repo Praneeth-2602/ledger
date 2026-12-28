@@ -56,23 +56,52 @@ def _build_prompt(question: str) -> str:
     )
 
 
-_JSON_BLOCK = re.compile(r"\{[\s\S]*?\}")
+def _strip_code_fence(text: str) -> str:
+    """Strip surrounding markdown code fences (e.g. ```json ... ```)."""
+    s = text.strip()
+    if s.startswith("```"):
+        lines = s.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        return "\n".join(lines).strip()
+    return s
+
+
+def _extract_first_json_object(text: str) -> dict[str, Any] | None:
+    """Extract the first valid JSON object using JSONDecoder.raw_decode.
+
+    Handles nested objects and trailing prose without truncating at the first '}'.
+    """
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start == -1:
+            return None
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        idx = start + 1
 
 
 def _parse_generation(text: str) -> dict[str, Any]:
     """Best-effort parse of the model's JSON output."""
-    text = text.strip()
+    cleaned = _strip_code_fence(text or "")
     try:
-        return json.loads(text)
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
     except json.JSONDecodeError:
         pass
-    m = _JSON_BLOCK.search(text)
-    if m:
-        try:
-            return json.loads(m.group(0))
-        except json.JSONDecodeError:
-            pass
-    return {"tool_calls": [], "answer": text}
+    obj = _extract_first_json_object(cleaned)
+    if obj is not None:
+        return obj
+    return {"tool_calls": [], "answer": cleaned}
 
 
 def run(model: str, split: str, limit: int | None, out: str) -> None:

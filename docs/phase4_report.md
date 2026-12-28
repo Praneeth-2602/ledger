@@ -155,3 +155,41 @@ See `results/drift_alert_timeline.json` for per-window metrics and full alert de
 **Bottom line:** Schema validity and tool selection meet section-5 targets on the test split. Abstention F1 (0.846) is a narrow miss (0.004 below 0.85 on test, 0.852 overall). Execution accuracy (0.811 vs ≥85%), numeric faithfulness (0.416 vs ≥98%), and schema-shift execution (0.000 vs ≥70%) are structural gaps — execution accuracy and numeric faithfulness stem from single-turn blind prediction; schema-shift execution is a data/harness bug (shifted gold calls use renamed arg names not matching tool function signatures), not model brittleness. All require two-turn training from scratch or schema-adaptation layers, not more iterations on the current objective.
 
 ---
+
+## 6. Locked SFT v3 Two-Turn Results (2026-12-28)
+
+After fixing the training/eval pipeline:
+- **Shared prompts (`src/planner/prompts.py`):** single source of truth for Turn 1 (`TOOL_CALLS_ONLY_SYSTEM`, compact `TOOL_SCHEMAS`) and Turn 2 (`ANSWER_FROM_OUTPUTS_SYSTEM`, compact tool outputs).
+- **Balanced JSON extraction (`scripts/run_baseline.py`):** replaced non-greedy regex with `json.JSONDecoder().raw_decode` + code-fence stripping.
+- **Aligned training (`scripts/prepare_sft_v3.py`, `configs/train_v3_rank16.yaml`):** 16,000 compact examples (8,000 Turn-1 + 8,000 Turn-2, `ABSTAIN_OVERSAMPLE = 1`, canonical arg names, 0 exec errors, 0 unfaithful dropped), format-matched `valid_v3.jsonl` (1,000), `mask_prompt: true`, zero truncation warnings (`val 1.282 → 0.019`, `train 0.013` over 400 iters, 19m31s).
+- **Alias-resolved gold execution (`scripts/eval_v1.py`, `scripts/drift_replay.py`):** 479/479 (100.0%) `schema_shifted_test` gold calls now execute cleanly.
+- **Real quantization study (`scripts/quantize_study.py`):** uses `LoRALinear.fuse(dequantize=True)` for `fp16`/`bf16`/`8-bit` (avoiding 4-bit rounding loss before dequantization) and keeps `4-bit` in its exact unfused serving mode.
+
+### Full Evaluation Scorecard (SFT v3, `adapters/sft_v3`)
+
+| Metric | Spec Target | Frozen Test (`n=500`, `eval_v3_test_full.json`) | `single` (151) | `multi` (283) | `unanswerable` (40) | `ambiguous` (26) | Shifted (`n=300`, `eval_v3_shifted_full.json`) |
+|--------|-------------|--------------------------------------------------|----------------|---------------|---------------------|------------------|-------------------------------------------------|
+| Schema validity | ≥98% | **1.000** ✓ | 1.000 | 1.000 | n/a | n/a | **1.000** ✓ |
+| Tool selection | ≥95% | 0.928 | 0.768 | **0.996** | **1.000** | **1.000** | 0.940 *(multi: 0.994)* |
+| Execution accuracy | ≥85% (≥70% shifted) | 0.780 | **0.871** ✓ | 0.764 | n/a | n/a | **0.809** ✓ *(+10.9 pts over target)* |
+| Numeric faithfulness | ≥98% | **0.998** ✓ *(499/500)* | 0.993 | **1.000** | **1.000** | **1.000** | **0.997** ✓ *(299/300)* |
+| Abstention F1 | ≥0.85 | 0.790 | n/a | n/a | **1.000** | **1.000** | **0.862** ✓ |
+
+### Quantization Study (`results/quant_study.json`, `n=25` per split)
+
+| Precision | Model Footprint | Time (`n=25×2`) | `test` SV | `test` TS | `test` NF | `test` AF1 | `shifted` NF | `shifted` EA |
+|-----------|-----------------|-----------------|-----------|-----------|-----------|------------|--------------|--------------|
+| `fp16` | 5,724.6 MB (1.0×) | 587.3s | **1.000** | **1.000** | **1.000** | **1.000** | **1.000** | 0.727 |
+| `bf16` | 5,724.6 MB (1.0×) | 612.7s | **1.000** | **1.000** | **1.000** | **1.000** | **1.000** | 0.727 |
+| `8-bit` | 3,123.5 MB (1.8× smaller) | 426.2s | **1.000** | **1.000** | **1.000** | **1.000** | **1.000** | 0.727 |
+| **`4-bit`** | **1,789.4 MB (3.2× smaller)** | **327.7s (1.8× faster)** | **1.000** | **1.000** | **1.000** | **1.000** | **1.000** | 0.727 |
+
+**Quantization gate:** 4-bit matches `fp16`/`bf16` with **0.0 pt loss** on numeric faithfulness (spec target: within 2 pts), while reducing parameter memory by **3.2×** and runtime by **1.8×**.
+
+### Documented Residual Gaps (Frozen Splits Unmodified)
+
+1. **`single` false abstentions (`tool_selection` 0.768, `abstention_f1` 0.790 on test):** `intent_20` (unanswerable) uses the same phrasing as `intent_01`/`intent_18` with `cutoff 2026-06-01`, causing the model to over-generalize `2026-*` cutoffs as unanswerable onto valid `2026-01-01` (and a few `2025-*`) queries. Recall on `unanswerable` and `ambiguous` is **1.000**.
+2. **`multi` execution accuracy (0.764 test vs 0.871 `single`):** frozen generator data contains uninferable random `calc` expressions (`intent_13`/`intent_14`, e.g., `71 * 56`, `191 / 74`), unmentioned `cutoff_date`/`horizon: 8` args (`intent_07`/`intent_12`), and optional `sku_group` differences on `get_promos` (`intent_09`/`intent_25`).
+3. **Unreported §5 items:** prompted frontier-model baseline and calibrated LLM-judge `explanation_quality` (`null`).
+
+---

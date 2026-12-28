@@ -1,26 +1,21 @@
 #!/usr/bin/env python3
-"""Phase 2: eval v1 -- run the SFT adapter through the section-5 eval harness.
+"""Run the SFT adapter through the section-5 eval harness.
 
 Loads mlx-community/Qwen2.5-3B-Instruct-4bit with an adapter, generates tool
-calls + answers for dev and test, executes them against the planning database,
-and reports overall and per-slice metrics to a JSON report.
+calls + answers for dev/test (or schema_shifted_test), executes them against
+the planning database, and reports overall and per-slice metrics to JSON.
 
-By default this runs in single-turn mode (tool_calls + answer in one
-generation), matching eval_v2/eval_v3/eval_v4. With --two-turn it runs a
-generate -> execute -> answer loop:
+By default this runs in aligned two-turn mode using planner.prompts (exact
+1:1 match with scripts/prepare_sft_v3.py):
 
-  1. model emits tool_calls only,
-  2. we execute them against the planning DB,
-  3. we feed the tool outputs back and the model writes the final answer.
-
-Two-turn mode is required for numeric_faithfulness to be meaningful: the metric
-demands every answer number appear in tool/calc output, and the model cannot
-predict unobservable decimals (e.g. per-week forecast_qty) blind, so it must
-see the tool outputs before writing the answer.
+  1. Turn 1: model emits {"tool_calls": [...]} only (compact TOOL_SCHEMAS).
+  2. We execute predicted tool calls against the DuckDB planning DB.
+  3. Turn 2: model emits {"answer": "..."} using ONLY the real tool outputs.
 
 Usage:
-    python3 scripts/eval_v1.py [--adapter adapters/sft_v2] [--out results/eval_v1.json]
-    python3 scripts/eval_v1.py --two-turn --adapter adapters/sft_v2 --out results/eval_v5.json
+    python3 scripts/eval_v1.py --adapter adapters/sft_v3 --out results/eval_v3.json
+    python3 scripts/eval_v1.py --adapter adapters/sft_v3 --split test --limit 100 --no-decision-gate
+    python3 scripts/eval_v1.py --adapter adapters/sft_v3 --split schema_shifted_test --no-decision-gate
 """
 from __future__ import annotations
 
@@ -42,8 +37,9 @@ from planner.eval import (  # noqa: E402
     schema_validity,
     tool_selection,
 )
+from planner.prompts import turn1_messages, turn2_messages  # noqa: E402
 from planner.schemas import TOOL_SCHEMAS  # noqa: E402
-from planner.tools import TOOL_FUNCS, connect  # noqa: E402
+from planner.tools import TOOL_FUNCS, call_with_alias_resolution, connect  # noqa: E402
 
 MODEL = "mlx-community/Qwen2.5-3B-Instruct-4bit"
 ADAPTER_DIR = os.path.join(ROOT, "adapters", "sft_v1")
@@ -57,23 +53,7 @@ SYSTEM_PROMPT = (
     "Tools:\n{tools}"
 )
 
-# Turn 1 of two-turn mode: the model only picks tool calls, no answer yet.
-TOOL_CALLS_ONLY_SYSTEM = (
-    "You are a meticulous supply-planning assistant. Output ONLY a JSON object "
-    "with key \"tool_calls\" (a list of {{\"name\",\"args\"}}). If the question "
-    "cannot be answered from the tools, output an empty \"tool_calls\" list.\n\n"
-    "Tools:\n{tools}"
-)
-
-# Turn 2 of two-turn mode: the model writes the answer from real tool outputs.
-ANSWER_FROM_OUTPUTS_SYSTEM = (
-    "You are a meticulous supply-planning assistant. You have already chosen "
-    "the tool calls and their outputs are shown below. Output ONLY a JSON "
-    "object with key \"answer\" (a short explanation). Use ONLY numbers that "
-    "appear in the tool outputs above. Do not compute, sum, or invent numbers "
-    "not present in the tool outputs. If the question cannot be answered, "
-    "output a refusal or clarification answer."
-)
+MAX_TOKENS = 512
 
 
 def _load_rb_helpers():
@@ -88,61 +68,60 @@ def _load_rb_helpers():
 rb = _load_rb_helpers()
 
 
-def _generate(model, tokenizer, messages):
+def _generate(model, tokenizer, messages, max_tokens: int = MAX_TOKENS):
     prompt = tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True
     )
-    return generate(model, tokenizer, prompt=prompt, max_tokens=256, verbose=False)
+    return generate(model, tokenizer, prompt=prompt, max_tokens=max_tokens, verbose=False)
 
 
-def _execute(conn, calls):
+def _execute(conn, calls, use_aliases: bool = False):
     outs = []
     for c in calls:
-        try:
-            outs.append(TOOL_FUNCS[c["name"]](conn, **c.get("args", {})))
-        except Exception as exc:  # noqa: BLE001
-            outs.append({"tool": c.get("name"), "error": str(exc)})
+        if not isinstance(c, dict) or "name" not in c:
+            outs.append({"tool": None, "error": "invalid call object"})
+            continue
+        args = c.get("args", {})
+        if not isinstance(args, dict):
+            outs.append({"tool": c.get("name"), "error": "args must be an object"})
+            continue
+        if use_aliases:
+            outs.append(call_with_alias_resolution(c["name"], conn, **args))
+        else:
+            try:
+                outs.append(TOOL_FUNCS[c["name"]](conn, **args))
+            except Exception as exc:  # noqa: BLE001
+                outs.append({"tool": c.get("name"), "error": str(exc)})
     return outs
 
 
-def _turn1_tool_calls(model, tokenizer, system, question):
+def _turn1_tool_calls(model, tokenizer, question: str) -> list[dict]:
     """Two-turn step 1: model emits tool_calls only."""
-    sys_prompt = TOOL_CALLS_ONLY_SYSTEM.format(
-        tools=json.dumps(TOOL_SCHEMAS, indent=2)
-    )
-    messages = [
-        {"role": "system", "content": sys_prompt},
-        {"role": "user", "content": f"Q: {question}\nA:"},
-    ]
-    gen = _generate(model, tokenizer, messages)
+    messages = turn1_messages(question)
+    gen = _generate(model, tokenizer, messages, max_tokens=MAX_TOKENS)
     parsed = rb._parse_generation(gen)
     if isinstance(parsed, list):
         return parsed
     if isinstance(parsed, dict):
-        return parsed.get("tool_calls", []) or []
+        calls = parsed.get("tool_calls", [])
+        return calls if isinstance(calls, list) else []
     return []
 
 
-def _turn2_answer(model, tokenizer, system, question, tool_calls, tool_outputs):
+def _turn2_answer(
+    model,
+    tokenizer,
+    question: str,
+    tool_calls: list[dict],
+    tool_outputs: list[dict],
+) -> str:
     """Two-turn step 2: model writes final answer from real tool outputs."""
-    tool_results = json.dumps(
-        [{"tool": c["name"], "output": o} for c, o in zip(tool_calls, tool_outputs)],
-        indent=2,
-        default=str,
-    )
-    messages = [
-        {"role": "system", "content": system},
-        {"role": "user", "content": f"Q: {question}\nA:"},
-        {"role": "assistant", "content": json.dumps({"tool_calls": tool_calls})},
-        {
-            "role": "user",
-            "content": f"Tool outputs:\n{tool_results}\n\nNow write ONLY the final answer.",
-        },
-    ]
-    gen = _generate(model, tokenizer, messages)
+    messages = turn2_messages(question, tool_calls, tool_outputs)
+    gen = _generate(model, tokenizer, messages, max_tokens=MAX_TOKENS)
     parsed = rb._parse_generation(gen)
     if isinstance(parsed, dict):
-        return parsed.get("answer", "") or ""
+        ans = parsed.get("answer", "")
+        return ans if isinstance(ans, str) else str(ans)
     return str(parsed) if parsed is not None else ""
 
 
@@ -165,19 +144,19 @@ def main() -> None:
         "--two-turn",
         action="store_true",
         default=True,
-        help="Use generate -> execute -> answer loop (tool calls first, then answer from tool outputs). Default: enabled.",
+        help="Use aligned generate -> execute -> answer loop. Default: enabled.",
     )
     parser.add_argument(
         "--no-two-turn",
         action="store_false",
         dest="two_turn",
-        help="Use single-turn mode (tool_calls + answer in one generation).",
+        help="Use legacy single-turn mode (tool_calls + answer in one generation).",
     )
     parser.add_argument(
         "--decision-gate",
         action="store_true",
         default=True,
-        help="Abort with non-zero exit if numeric_faithfulness < 0.9 (spec section 4 decision gate). Default: enabled.",
+        help="Abort with non-zero exit if numeric_faithfulness < 0.9. Default: enabled.",
     )
     parser.add_argument(
         "--no-decision-gate",
@@ -187,54 +166,71 @@ def main() -> None:
     )
     parser.add_argument(
         "--split",
-        choices=["dev", "test"],
+        choices=["dev", "test", "schema_shifted_test"],
         default=None,
-        help="Only run one split (dev or test). Default: run both.",
+        help="Only run one split. Default: run dev + test.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional cap on examples per split for fast iteration.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from existing sidecar records file (only valid when adapter/mode match).",
     )
     args = parser.parse_args()
-    rb = _load_rb_helpers()
+
     conn = connect()
     model, tokenizer = load(MODEL, adapter_path=args.adapter)
 
-    system = SYSTEM_PROMPT.format(tools=json.dumps(TOOL_SCHEMAS, indent=2))
+    legacy_system = SYSTEM_PROMPT.format(tools=json.dumps(TOOL_SCHEMAS, indent=2))
     records = []
     skip_count = 0
     sidecar = None
-    if args.split:
+    if args.split and args.resume:
         sidecar = args.out.replace(".json", f"_{args.split}_records.json")
         if os.path.exists(sidecar):
             with open(sidecar) as f:
                 records = json.load(f)
             skip_count = len(records)
             print(f"Resuming {args.split} from example {skip_count} ({skip_count} records already saved)")
+    elif args.split:
+        sidecar = args.out.replace(".json", f"_{args.split}_records.json")
+
     splits = [args.split] if args.split else ("dev", "test")
     for split in splits:
         src = os.path.join(ROOT, "data", "splits", f"{split}.jsonl")
         with open(src) as f:
             examples = [json.loads(l) for l in f]
+        if args.limit is not None:
+            examples = examples[: args.limit]
+        gold_use_aliases = split == "schema_shifted_test"
         for i, ex in enumerate(examples):
             if i < skip_count:
                 continue
             question = ex["question"]
             if args.two_turn:
-                pred_calls = _turn1_tool_calls(model, tokenizer, system, question)
-                pred_outputs = _execute(conn, pred_calls)
+                pred_calls = _turn1_tool_calls(model, tokenizer, question)
+                pred_outputs = _execute(conn, pred_calls, use_aliases=False)
                 pred_answer = _turn2_answer(
-                    model, tokenizer, system, question, pred_calls, pred_outputs
+                    model, tokenizer, question, pred_calls, pred_outputs
                 )
             else:
                 messages = [
-                    {"role": "system", "content": system},
+                    {"role": "system", "content": legacy_system},
                     {"role": "user", "content": f"Q: {question}\nA:"},
                 ]
-                gen = _generate(model, tokenizer, messages)
+                gen = _generate(model, tokenizer, messages, max_tokens=MAX_TOKENS)
                 parsed = rb._parse_generation(gen)
                 pred_calls = parsed.get("tool_calls", []) or []
                 pred_answer = parsed.get("answer", "") or ""
-                pred_outputs = _execute(conn, pred_calls)
+                pred_outputs = _execute(conn, pred_calls, use_aliases=False)
 
             gold_calls = ex.get("gold_tool_calls") or []
-            gold_outputs = _execute(conn, gold_calls)
+            gold_outputs = _execute(conn, gold_calls, use_aliases=gold_use_aliases)
             records.append({
                 "question": ex["question"],
                 "intent_id": ex["intent_id"],
@@ -249,17 +245,15 @@ def main() -> None:
             })
             if (i + 1) % 50 == 0:
                 mode = "two-turn" if args.two_turn else "single-turn"
-                print(f"  [{mode}] processed {i + 1} examples")
+                print(f"  [{mode}:{split}] processed {i + 1}/{len(examples)}", flush=True)
                 if args.split and sidecar:
                     with open(sidecar, "w") as f:
                         json.dump(records, f, indent=2, default=str)
 
-    # Save raw records for combination across splits
-    if args.split:
-        records_out = args.out.replace(".json", f"_{args.split}_records.json")
-        with open(records_out, "w") as f:
+    if args.split and sidecar:
+        with open(sidecar, "w") as f:
             json.dump(records, f, indent=2, default=str)
-        print(f"Saved {len(records)} records -> {records_out}")
+        print(f"Saved {len(records)} records -> {sidecar}")
 
     overall = _metrics(records)
     per_slice = {}
@@ -268,7 +262,7 @@ def main() -> None:
         if sub:
             per_slice[cat] = _metrics(sub)
     per_split = {}
-    for sp in ("dev", "test"):
+    for sp in ("dev", "test", "schema_shifted_test"):
         sub = [r for r in records if r["split"] == sp]
         if sub:
             per_split[sp] = _metrics(sub)
@@ -288,7 +282,6 @@ def main() -> None:
     print(json.dumps(report, indent=2))
     print(f"Eval report -> {out}")
 
-    # Decision gate: abort if numeric faithfulness below spec threshold.
     if args.decision_gate:
         nf = overall.get("numeric_faithfulness", 0.0)
         if nf < 0.9:

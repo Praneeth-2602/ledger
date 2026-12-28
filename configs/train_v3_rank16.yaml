@@ -1,4 +1,5 @@
-# SFT v3 LoRA config — rank 16, seq 2048
+# SFT v3 LoRA config — rank 16, seq 2048, mask_prompt enabled
+mask_prompt: true
 lora_parameters:
   rank: 16
   dropout: 0.0

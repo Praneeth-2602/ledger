@@ -1,57 +1,58 @@
 #!/usr/bin/env python3
-"""Phase 4 Step 4: prepare SFT v3 training data.
+"""Prepare aligned two-turn SFT v3 training and validation data.
 
-Produces data/sft/train_v3.jsonl in chat format with tool messages:
+Produces TWO matched JSONL files using the exact same prompt templates as
+scripts/eval_v1.py (from planner.prompts):
 
-    [user] question → [assistant] tool_call → [tool] executed result → [assistant] answer
+  - data/sft/train_v3.jsonl (from data/splits/train_filtered.jsonl)
+  - data/sft/valid_v3.jsonl (from data/splits/dev.jsonl)
 
-Key spec requirements:
-  - Chat format with tool messages (not single-turn tool_calls + answer)
-  - Alias augmentation with hold-out vocabulary (renamed arg names for schema-shift robustness)
-  - Teacher faithfulness filtering (drop examples whose answer is not numerically faithful to tool outputs)
-  - Gold-call execution filter (keep only examples where gold calls execute cleanly, using alias resolution)
-  - Over-sample worst slices (multi, unanswerable, ambiguous)
+Each planning example emits two clean, compact, independently masked examples:
 
-Consumes data/splits/train_filtered.jsonl. Produces data/sft/train_v3.jsonl.
+  Turn 1 (tool selection / abstention):
+    [system] TOOL_CALLS_ONLY_SYSTEM (compact TOOL_SCHEMAS)
+    [user]   Q: {question}\nA:
+    [assistant] {"tool_calls": [...]}   (empty list for unanswerable/ambiguous)
+
+  Turn 2 (grounded answer synthesis):
+    [system] ANSWER_FROM_OUTPUTS_SYSTEM
+    [user]   Q: {question}\nTool outputs:\n[...]\n\nNow write ONLY the final answer as JSON.
+    [assistant] {"answer": "..."}
+
+Key fixes vs. the earlier prepare_sft_v3.py:
+  - Uses shared planner.prompts (exact 1:1 match with eval_v1.py --two-turn).
+  - Compact JSON schemas & tool outputs (no truncation at max_seq_length=2048).
+  - Canonical TOOL_SCHEMAS arg names only (removes alias injection that broke
+    schema_validity in eval_v3.json: 0.086 -> ~1.0).
+  - Writes a format-matched valid_v3.jsonl instead of symlinking single-turn valid.jsonl.
+  - Shuffles Turn-1 and Turn-2 examples with balanced abstention oversampling.
+  - Filters Turn-2 answers for 100% numeric faithfulness to real tool outputs.
+
+Usage:
+    python3 scripts/prepare_sft_v3.py
 """
 from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import sys
-from typing import Any
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from planner.schemas import TOOL_SCHEMAS  # noqa: E402
-from planner.tools import (  # noqa: E402
-    TOOL_FUNCS,
-    ARG_ALIASES,
-    connect,
-    resolve_args,
-    call_with_alias_resolution,
-)
 from planner.eval import _numbers_in_obj  # noqa: E402
+from planner.prompts import turn1_messages, turn2_messages  # noqa: E402
+from planner.tools import TOOL_FUNCS, connect  # noqa: E402
 
 NUM_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?(?:\s*%)?")
-
-SYSTEM_PROMPT = (
-    "You are a meticulous supply-planning assistant. Answer each question "
-    "by calling the available tools. Output ONLY a JSON object with keys "
-    '"tool_calls" (list of {{"name","args"}}) and "answer" (short explanation). '
-    "If the question cannot be answered from the tools, output an empty "
-    '"tool_calls" list and a refusal or clarification answer.\n\n'
-    "Tools:\n{tools}"
-)
 
 REFUSAL = "I can't answer that from the available planning tools."
 CLARIFY = "Could you clarify which metric and timeframe you'd like for {sku_group}?"
 
-WORST_SLICES = ("multi", "unanswerable", "ambiguous")
-OVERSAMPLE_FACTOR = 5
-ALIAS_AUGMENT_FACTOR = 3  # how many alias variants per answerable example
+ABSTAIN_OVERSAMPLE = 1  # natural distribution avoids false abstentions on intent_18/intent_01
+SEED = 42
 
 
 def _numbers_in_text(text: str) -> set[float]:
@@ -67,10 +68,7 @@ def _numbers_in_text(text: str) -> set[float]:
 
 
 def _is_faithful(answer: str, tool_outputs: list[dict]) -> bool:
-    """True if every number in the answer appears in tool/calc output.
-
-    No numbers in the answer is vacuously faithful.
-    """
+    """True if every number in the answer appears in tool/calc output."""
     answer_nums = _numbers_in_text(answer)
     if not answer_nums:
         return True
@@ -80,35 +78,53 @@ def _is_faithful(answer: str, tool_outputs: list[dict]) -> bool:
     return all(any(abs(a - b) < 1e-3 for b in allowed) for a in answer_nums)
 
 
-def _summarize(call, out):
+def _summarize(call: dict, out: dict) -> str:
     name = call["name"]
-    args = call.get("args", {})
     if name == "get_forecast":
         rows = out.get("rows", [])
         if not rows:
-            return "get_forecast -> no rows."
+            return "get_forecast returned no rows."
         weekly = ", ".join(
-            f"week {r.get('horizon_week')}: {r.get('forecast_qty')}" for r in rows
+            f"{r.get('model_name')} week {r.get('horizon_week')}: {r.get('forecast_qty')}"
+            for r in rows
         )
-        return f"{weekly}; {out.get('n')} rows."
+        return f"Forecast ({out.get('n')} rows): {weekly}."
     if name == "compare_versions":
-        return f"{out.get('n')} model-week rows compared."
+        rows = out.get("rows", [])
+        if not rows:
+            return "compare_versions returned no rows."
+        summary = ", ".join(
+            f"{r.get('model_name')} w{r.get('horizon_week')}: {r.get('qty_a')} to {r.get('qty_b')} (diff {r.get('diff')}, {r.get('pct_change')}%)"
+            for r in rows[:6]
+        )
+        return f"Version comparison ({out.get('n')} rows): {summary}."
     if name == "get_overrides":
-        return f"{out.get('n')} overrides."
+        rows = out.get("rows", [])
+        if not rows:
+            return "No overrides found (0 overrides)."
+        return f"{out.get('n')} overrides found."
     if name == "get_promos":
-        return f"{out.get('n')} promo events."
+        rows = out.get("rows", [])
+        if not rows:
+            return "No promo events found (0 promos)."
+        return f"{out.get('n')} promo events found."
     if name == "get_inventory":
         row = out.get("row")
         if row:
-            return f"on_hand {row.get('on_hand')}, service_level {row.get('service_level')}."
-        return "get_inventory -> not found."
+            return (
+                f"Inventory: on_hand {row.get('on_hand')}, "
+                f"on_order {row.get('on_order')}, "
+                f"service_level {row.get('service_level')}, "
+                f"base_stock {row.get('base_stock')}."
+            )
+        return "Inventory record not found."
     if name == "calc":
         res = out.get("result")
-        return f"calc result {res}." if res is not None else "calc -> error."
-    return f"{name} -> {out}."
+        return f"Calculation result: {res}." if res is not None else "Calculation error."
+    return f"{name} completed."
 
 
-def _build_answer(tool_calls, tool_outputs, intent_name):
+def _build_answer(tool_calls: list[dict], tool_outputs: list[dict], intent_name: str) -> str:
     if not tool_calls:
         if intent_name in ("vague_performance", "unclear_recent"):
             return CLARIFY.format(sku_group="that SKU group")
@@ -116,168 +132,128 @@ def _build_answer(tool_calls, tool_outputs, intent_name):
     return " ".join(_summarize(c, o) for c, o in zip(tool_calls, tool_outputs))
 
 
-def _gold_calls_execute(conn, ex) -> bool:
-    """True if every gold tool call executes cleanly (no exception, no error field),
-    using alias resolution for shifted arg names."""
-    gold = ex.get("gold_tool_calls") or []
-    for call in gold:
-        out = call_with_alias_resolution(call["name"], conn, **call.get("args", {}))
+def _execute_strict(conn, calls: list[dict]) -> tuple[list[dict], bool]:
+    """Execute gold calls strictly against TOOL_FUNCS (canonical arg names)."""
+    outputs: list[dict] = []
+    for call in calls:
+        name = call.get("name")
+        func = TOOL_FUNCS.get(name)
+        if func is None:
+            return [], False
+        try:
+            out = func(conn, **call.get("args", {}))
+        except Exception:  # noqa: BLE001
+            return [], False
         if isinstance(out, dict) and out.get("error"):
-            return False
-    return True
+            return [], False
+        outputs.append(out)
+    return outputs, True
 
 
-def _alias_variants(ex, conn) -> list[dict]:
-    """Generate alias-augmented variants of an answerable example.
+def _build_pairs(
+    examples: list[dict], conn, oversample_abstain: int = 1
+) -> tuple[list[dict], dict]:
+    """Build Turn-1 and Turn-2 SFT message records from split examples."""
+    records: list[dict] = []
+    stats = {
+        "input": len(examples),
+        "exec_failed": 0,
+        "unfaithful_dropped": 0,
+        "turn1_written": 0,
+        "turn2_written": 0,
+        "max_chars": 0,
+    }
 
-    For each gold tool call, rename some real args to their alias equivalents
-    (e.g. sku_group → sku_id, month → period). The model learns to emit these
-    alias names, and the alias-resolution layer in tools.py resolves them at
-    inference time.
-    """
-    gold = ex.get("gold_tool_calls") or []
-    if not gold:
-        return []
+    for ex in examples:
+        question = ex["question"]
+        gold = ex.get("gold_tool_calls") or []
+        is_abstain = ex.get("answerable") is not True
+        intent_name = ex.get("intent_name", "")
+        reps = oversample_abstain if is_abstain else 1
 
-    variants = []
-    for _ in range(ALIAS_AUGMENT_FACTOR):
-        variant = dict(ex)
-        new_calls = []
-        for call in gold:
-            new_args = dict(call.get("args", {}))
-            # Pick 1-2 real args to replace with aliases
-            aliases = ARG_ALIASES.get(call["name"], {})
-            # Build reverse mapping: real -> alias
-            reverse: dict[str, list[str]] = {}
-            for alias, real in aliases.items():
-                reverse.setdefault(real, []).append(alias)
-            real_args = {k: v for k, v in new_args.items() if k in reverse}
-            if real_args:
-                # Replace 1-2 real args with aliases
-                items = list(real_args.items())
-                n_replace = min(2, len(items))
-                for k, v in items[:n_replace]:
-                    alias_opts = reverse[k]
-                    new_args.pop(k, None)
-                    new_args[alias_opts[0]] = v
-            new_calls.append({"name": call["name"], "args": new_args})
-        variant["gold_tool_calls"] = new_calls
-        variant["_alias_variant"] = True
-        variants.append(variant)
-    return variants
+        if is_abstain:
+            gold_calls: list[dict] = []
+            gold_outputs: list[dict] = []
+        else:
+            gold_calls = gold
+            gold_outputs, ok = _execute_strict(conn, gold_calls)
+            if not ok:
+                stats["exec_failed"] += 1
+                continue
 
+        answer = _build_answer(gold_calls, gold_outputs, intent_name)
+        if not _is_faithful(answer, gold_outputs):
+            stats["unfaithful_dropped"] += 1
+            continue
 
-def _convert_with_tool_messages(ex, conn):
-    """Convert an example to chat format with tool messages.
-
-    Format:
-      [system] system prompt
-      [user] Q: question
-      [assistant] {"tool_calls": [...]}   (or empty for unanswerable/ambiguous)
-      [tool] {"tool": name, "output": result}   (one per tool call, only for answerable)
-      [assistant] final answer
-    """
-    gold = ex.get("gold_tool_calls") or []
-    is_abstain = ex.get("answerable") is not True
-
-    if is_abstain:
-        answer = _build_answer([], [], ex.get("intent_name", ""))
-        system = SYSTEM_PROMPT.format(tools=json.dumps(TOOL_SCHEMAS, indent=2))
-        return {
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": f"Q: {ex['question']}\nA:"},
-                {"role": "assistant", "content": json.dumps({"tool_calls": [], "answer": answer})},
-            ]
-        }
-
-    outputs = [
-        call_with_alias_resolution(c["name"], conn, **c.get("args", {}))
-        for c in gold
-    ]
-    answer = _build_answer(gold, outputs, ex.get("intent_name", ""))
-    system = SYSTEM_PROMPT.format(tools=json.dumps(TOOL_SCHEMAS, indent=2))
-
-    messages = [
-        {"role": "system", "content": system},
-        {"role": "user", "content": f"Q: {ex['question']}\nA:"},
-    ]
-    for call, out in zip(gold, outputs):
-        messages.append(
-            {"role": "assistant", "content": json.dumps({"tool_calls": [call]})}
-        )
-        messages.append(
+        # Turn 1 record
+        t1_msgs = turn1_messages(question) + [
             {
-                "role": "tool",
-                "content": json.dumps(
-                    {"tool": call["name"], "output": out}, default=str
-                ),
+                "role": "assistant",
+                "content": json.dumps({"tool_calls": gold_calls}, separators=(",", ":")),
             }
+        ]
+        # Turn 2 record
+        t2_msgs = turn2_messages(question, gold_calls, gold_outputs) + [
+            {
+                "role": "assistant",
+                "content": json.dumps({"answer": answer}, separators=(",", ":")),
+            }
+        ]
+
+        t1_rec = {"messages": t1_msgs}
+        t2_rec = {"messages": t2_msgs}
+        stats["max_chars"] = max(
+            stats["max_chars"],
+            sum(len(m["content"]) for m in t1_msgs),
+            sum(len(m["content"]) for m in t2_msgs),
         )
-    messages.append(
-        {"role": "assistant", "content": json.dumps({"tool_calls": gold, "answer": answer})}
-    )
-    return {"messages": messages}
+
+        for _ in range(reps):
+            records.append(t1_rec)
+            stats["turn1_written"] += 1
+            records.append(t2_rec)
+            stats["turn2_written"] += 1
+
+    return records, stats
+
+
+def _write_jsonl(path: str, records: list[dict]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        for rec in records:
+            f.write(json.dumps(rec) + "\n")
 
 
 def main() -> None:
-    # 1. Load training examples
-    src = os.path.join(ROOT, "data", "splits", "train_filtered.jsonl")
-    with open(src) as f:
-        examples = [json.loads(l) for l in f]
-
-    # 2. Partition by slice
-    worst_examples = [ex for ex in examples if ex.get("category") in WORST_SLICES]
-    other_examples = [ex for ex in examples if ex.get("category") not in WORST_SLICES]
-
-    # 3. Over-sample worst slices
-    enriched = list(other_examples)
-    for _ in range(OVERSAMPLE_FACTOR):
-        enriched.extend(worst_examples)
-
-    # 4. Alias augmentation: create variants with renamed arg names
+    rng = random.Random(SEED)
     conn = connect()
-    alias_variants = []
-    for ex in enriched:
-        if ex.get("answerable") is True and ex.get("gold_tool_calls"):
-            alias_variants.extend(_alias_variants(ex, conn))
-    enriched.extend(alias_variants)
-    print(f"added {len(alias_variants)} alias-augmented variants")
 
-    # 5. Gold-call execution filter (using alias resolution)
-    kept = [ex for ex in enriched if _gold_calls_execute(conn, ex)]
-    print(f"after gold-call execution filter: {len(kept)} (from {len(enriched)})")
+    train_src = os.path.join(ROOT, "data", "splits", "train_filtered.jsonl")
+    dev_src = os.path.join(ROOT, "data", "splits", "dev.jsonl")
+    with open(train_src) as f:
+        train_examples = [json.loads(l) for l in f]
+    with open(dev_src) as f:
+        dev_examples = [json.loads(l) for l in f]
 
-    # 6. Teacher faithfulness filtering: drop examples whose answer
-    #    contains numbers not present in tool-output leaves.
-    faithful = []
-    dropped = 0
-    for ex in kept:
-        gold = ex.get("gold_tool_calls") or []
-        outputs = [
-            call_with_alias_resolution(c["name"], conn, **c.get("args", {}))
-            for c in gold
-        ]
-        answer = _build_answer(gold, outputs, ex.get("intent_name", ""))
-        if _is_faithful(answer, outputs):
-            faithful.append(ex)
-        else:
-            dropped += 1
-    kept = faithful
-    print(f"dropped {dropped} unfaithful examples")
-    print(f"after teacher faithfulness filter: {len(kept)}")
+    train_records, train_stats = _build_pairs(
+        train_examples, conn, oversample_abstain=ABSTAIN_OVERSAMPLE
+    )
+    rng.shuffle(train_records)
+    train_out = os.path.join(ROOT, "data", "sft", "train_v3.jsonl")
+    _write_jsonl(train_out, train_records)
 
-    # 7. Convert and write in chat format with tool messages
-    out_dir = os.path.join(ROOT, "data", "sft")
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, "train_v3.jsonl")
-    with open(out_path, "w") as f:
-        n = 0
-        for ex in kept:
-            rec = _convert_with_tool_messages(ex, conn)
-            f.write(json.dumps(rec) + "\n")
-            n += 1
-    print(f"wrote train_v3: {n} -> {out_path}")
+    valid_records, valid_stats = _build_pairs(
+        dev_examples, conn, oversample_abstain=1
+    )
+    rng.shuffle(valid_records)
+    valid_out = os.path.join(ROOT, "data", "sft", "valid_v3.jsonl")
+    _write_jsonl(valid_out, valid_records)
+
+    print(f"wrote train_v3: {len(train_records)} -> {train_out}")
+    print(f"  train stats: {train_stats}")
+    print(f"wrote valid_v3: {len(valid_records)} -> {valid_out}")
+    print(f"  valid stats: {valid_stats}")
 
 
 if __name__ == "__main__":

@@ -36,18 +36,20 @@ from planner.eval import (  # noqa: E402
     schema_validity,
     tool_selection,
 )
+from planner.prompts import turn1_messages, turn2_messages  # noqa: E402
 from planner.schemas import TOOL_SCHEMAS  # noqa: E402
-from planner.tools import TOOL_FUNCS, connect  # noqa: E402
+from planner.tools import TOOL_FUNCS, call_with_alias_resolution, connect  # noqa: E402
 from planner.dashboard import compute_metrics, stream_alerts, first_alert_index  # noqa: E402
 from planner.monitor import schema_fingerprint  # noqa: E402
 
 MODEL = "mlx-community/Qwen2.5-3B-Instruct-4bit"
-ADAPTER_DIR = os.path.join(ROOT, "adapters", "sft_v2")
+ADAPTER_DIR = os.path.join(ROOT, "adapters", "sft_v3")
 
 STREAM_FROZEN_N = 300  # first N frozen-test requests in the stream
 STREAM_SHIFTED_N = 300  # all shifted requests in the stream
 WINDOW_SIZE = 200
 MIN_WINDOW = 50
+MAX_TOKENS = 512
 
 SYSTEM_PROMPT = (
     "You are a meticulous supply-planning assistant. Answer each question "
@@ -63,16 +65,19 @@ def _generate(model, tokenizer, messages):
     prompt = tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True
     )
-    return generate(model, tokenizer, prompt=prompt, max_tokens=256, verbose=False)
+    return generate(model, tokenizer, prompt=prompt, max_tokens=MAX_TOKENS, verbose=False)
 
 
-def _execute(conn, calls):
+def _execute(conn, calls, use_aliases: bool = False):
     outs = []
     for c in calls:
-        try:
-            outs.append(TOOL_FUNCS[c["name"]](conn, **c.get("args", {})))
-        except Exception:  # noqa: BLE001
-            outs.append({"tool": c.get("name"), "error": "exception"})
+        if use_aliases:
+            outs.append(call_with_alias_resolution(c["name"], conn, **c.get("args", {})))
+        else:
+            try:
+                outs.append(TOOL_FUNCS[c["name"]](conn, **c.get("args", {})))
+            except Exception:  # noqa: BLE001
+                outs.append({"tool": c.get("name"), "error": "exception"})
     return outs
 
 
@@ -88,22 +93,32 @@ def _metrics(rs):
 
 
 def _run_examples(model, tokenizer, conn, system, examples, split_name):
-    """Run single-turn eval on a list of examples, returning per-example records."""
+    """Run aligned two-turn eval on a list of examples, returning per-example records."""
     records = []
     for ex in examples:
         question = ex["question"]
-        messages = [
-            {"role": "system", "content": system},
-            {"role": "user", "content": f"Q: {question}\nA:"},
-        ]
-        gen = _generate(model, tokenizer, messages)
-        parsed = ev.rb._parse_generation(gen)
-        pred_calls = parsed.get("tool_calls", []) or []
-        pred_answer = parsed.get("answer", "") or ""
-        pred_outputs = _execute(conn, pred_calls)
+        gen1 = _generate(model, tokenizer, turn1_messages(question))
+        parsed1 = ev.rb._parse_generation(gen1)
+        if isinstance(parsed1, list):
+            pred_calls = parsed1
+        elif isinstance(parsed1, dict):
+            c = parsed1.get("tool_calls", [])
+            pred_calls = c if isinstance(c, list) else []
+        else:
+            pred_calls = []
+
+        pred_outputs = _execute(conn, pred_calls, use_aliases=False)
+
+        gen2 = _generate(model, tokenizer, turn2_messages(question, pred_calls, pred_outputs))
+        parsed2 = ev.rb._parse_generation(gen2)
+        if isinstance(parsed2, dict):
+            ans = parsed2.get("answer", "")
+            pred_answer = ans if isinstance(ans, str) else str(ans)
+        else:
+            pred_answer = str(parsed2) if parsed2 is not None else ""
 
         gold_calls = ex.get("gold_tool_calls") or []
-        gold_outputs = _execute(conn, gold_calls)
+        gold_outputs = _execute(conn, gold_calls, use_aliases=(split_name == "schema_shifted"))
 
         # Detect tool execution errors and empty results for event-log fields
         tool_exec_errors = []
@@ -143,28 +158,88 @@ def _run_examples(model, tokenizer, conn, system, examples, split_name):
     return records
 
 
+def _enrich_stream_record(r: dict, conn, split_name: str) -> dict:
+    """Attach spec §7 monitoring / drift fields to an evaluated record."""
+    pred_outputs = r.get("tool_outputs") or []
+    tool_exec_errors = []
+    empty_result = False
+    unknown_identifier = False
+    for out in pred_outputs:
+        if isinstance(out, dict) and "error" in out:
+            tool_exec_errors.append(out.get("error", "exception"))
+        if isinstance(out, dict) and out.get("n", 1) == 0:
+            empty_result = True
+        if isinstance(out, dict) and out.get("found") is False:
+            unknown_identifier = True
+    rec = dict(r)
+    rec["split"] = split_name
+    rec.setdefault("tool_exec_errors", tool_exec_errors)
+    rec.setdefault("empty_result", empty_result)
+    rec.setdefault("unknown_identifier", unknown_identifier)
+    rec.setdefault("schema_fingerprint", schema_fingerprint(conn))
+    rec["grounding_check_result"] = numeric_faithfulness([r]) == 1.0
+    rec["schema_valid"] = (
+        schema_validity([r]) == 1.0 if r.get("predicted_tool_calls") else True
+    )
+    rec["execution_ok"] = not bool(tool_exec_errors)
+    rec.setdefault("fallback_used", False)
+    rec.setdefault("latency_ms", 0)
+    rec.setdefault("tokens", 0)
+    return rec
+
+
 def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Drift replay & rolling-window alerts.")
+    parser.add_argument(
+        "--frozen-records",
+        default=None,
+        help="Optional pre-evaluated frozen test records JSON (skips GPU re-run).",
+    )
+    parser.add_argument(
+        "--shifted-records",
+        default=None,
+        help="Optional pre-evaluated schema-shifted records JSON (skips GPU re-run).",
+    )
+    args = parser.parse_args()
+
     conn = connect()
-    model, tokenizer = load(MODEL, adapter_path=ADAPTER_DIR)
 
-    system = SYSTEM_PROMPT.format(tools=json.dumps(TOOL_SCHEMAS, indent=2))
+    if args.frozen_records and args.shifted_records:
+        with open(args.frozen_records) as f:
+            frozen_raw = json.load(f)[:STREAM_FROZEN_N]
+        with open(args.shifted_records) as f:
+            shifted_raw = json.load(f)[:STREAM_SHIFTED_N]
+        print(
+            f"Replaying saved records: {len(frozen_raw)} frozen + {len(shifted_raw)} shifted "
+            f"= {len(frozen_raw) + len(shifted_raw)} events"
+        )
+        stream_records = [
+            _enrich_stream_record(r, conn, "test") for r in frozen_raw
+        ] + [
+            _enrich_stream_record(r, conn, "schema_shifted") for r in shifted_raw
+        ]
+    else:
+        model, tokenizer = load(MODEL, adapter_path=ADAPTER_DIR)
+        system = SYSTEM_PROMPT.format(tools=json.dumps(TOOL_SCHEMAS, indent=2))
 
-    # ---- Load splits ----
-    with open(os.path.join(ROOT, "data", "splits", "test.jsonl")) as f:
-        frozen_all = [json.loads(l) for l in f]
-    with open(os.path.join(ROOT, "data", "splits", "schema_shifted_test.jsonl")) as f:
-        shifted_all = [json.loads(l) for l in f]
+        with open(os.path.join(ROOT, "data", "splits", "test.jsonl")) as f:
+            frozen_all = [json.loads(l) for l in f]
+        with open(os.path.join(ROOT, "data", "splits", "schema_shifted_test.jsonl")) as f:
+            shifted_all = [json.loads(l) for l in f]
 
-    # Stream: first STREAM_FROZEN_N frozen-test, then all shifted
-    frozen_stream = frozen_all[:STREAM_FROZEN_N]
-    shifted_stream = shifted_all[:STREAM_SHIFTED_N]
+        frozen_stream = frozen_all[:STREAM_FROZEN_N]
+        shifted_stream = shifted_all[:STREAM_SHIFTED_N]
 
-    print(f"Running stream: {len(frozen_stream)} frozen + {len(shifted_stream)} shifted = {len(frozen_stream) + len(shifted_stream)} events")
+        print(
+            f"Running stream: {len(frozen_stream)} frozen + {len(shifted_stream)} shifted "
+            f"= {len(frozen_stream) + len(shifted_stream)} events"
+        )
 
-    # ---- Run stream ----
-    stream_records = []
-    stream_records.extend(_run_examples(model, tokenizer, conn, system, frozen_stream, "test"))
-    stream_records.extend(_run_examples(model, tokenizer, conn, system, shifted_stream, "schema_shifted"))
+        stream_records = []
+        stream_records.extend(_run_examples(model, tokenizer, conn, system, frozen_stream, "test"))
+        stream_records.extend(_run_examples(model, tokenizer, conn, system, shifted_stream, "schema_shifted"))
 
     # ---- Aggregate metrics per split (backward compatibility) ----
     frozen_records = [r for r in stream_records if r["split"] == "test"]

@@ -82,10 +82,15 @@ def schema_validity(records: list[dict]) -> float:
         return 0.0
     total = valid = 0
     for r in records:
-        for call in r.get("predicted_tool_calls", []):
+        calls = r.get("predicted_tool_calls") or []
+        for call in calls:
             total += 1
+            if not isinstance(call, dict):
+                continue
             name = call.get("name")
             args = call.get("args", {})
+            if not isinstance(args, dict):
+                continue
             schema = schemas.TOOL_SCHEMAS.get(name)
             if schema is None:
                 continue

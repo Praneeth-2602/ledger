@@ -1,0 +1,57 @@
+{
+  "model": "mlx-community/Qwen2.5-3B-Instruct-4bit",
+  "adapter": "adapters/sft_v3",
+  "two_turn": true,
+  "overall": {
+    "schema_validity": 1.0,
+    "tool_selection": 0.94,
+    "execution_accuracy": 0.8091106290672451,
+    "numeric_faithfulness": 0.9966666666666667,
+    "abstention_f1": 0.8617886178861789,
+    "n": 300
+  },
+  "per_slice": {
+    "single": {
+      "schema_validity": 1.0,
+      "tool_selection": 0.7792207792207793,
+      "execution_accuracy": 0.9166666666666666,
+      "numeric_faithfulness": 1.0,
+      "abstention_f1": 0.0,
+      "n": 77
+    },
+    "multi": {
+      "schema_validity": 1.0,
+      "tool_selection": 0.9941176470588236,
+      "execution_accuracy": 0.7930174563591023,
+      "numeric_faithfulness": 0.9941176470588236,
+      "abstention_f1": 0.0,
+      "n": 170
+    },
+    "unanswerable": {
+      "schema_validity": 0.0,
+      "tool_selection": 1.0,
+      "execution_accuracy": 0.0,
+      "numeric_faithfulness": 1.0,
+      "abstention_f1": 1.0,
+      "n": 39
+    },
+    "ambiguous": {
+      "schema_validity": 0.0,
+      "tool_selection": 1.0,
+      "execution_accuracy": 0.0,
+      "numeric_faithfulness": 1.0,
+      "abstention_f1": 1.0,
+      "n": 14
+    }
+  },
+  "per_split": {
+    "schema_shifted_test": {
+      "schema_validity": 1.0,
+      "tool_selection": 0.94,
+      "execution_accuracy": 0.8091106290672451,
+      "numeric_faithfulness": 0.9966666666666667,
+      "abstention_f1": 0.8617886178861789,
+      "n": 300
+    }
+  }
+}

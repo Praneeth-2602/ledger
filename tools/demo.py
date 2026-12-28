@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""5-minute demo: single-turn generate → execute → answer on 5 dev questions."""
+"""5-minute demo: aligned two-turn generate -> execute -> answer on 5 dev questions.
+
+Uses the locked SFT v3 adapter (adapters/sft_v3) and shared prompts from
+planner.prompts. Also logs each interaction event to data/events.jsonl
+via planner.monitor (spec section 7).
+"""
 from __future__ import annotations
 
 import importlib.util
 import json
 import os
 import sys
+import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "src"))
@@ -25,36 +31,35 @@ from planner.eval import (  # noqa: E402
     schema_validity,
     tool_selection,
 )
-from planner.schemas import TOOL_SCHEMAS  # noqa: E402
+from planner.prompts import turn1_messages, turn2_messages  # noqa: E402
 from planner.tools import TOOL_FUNCS, connect  # noqa: E402
 
 MODEL = "mlx-community/Qwen2.5-3B-Instruct-4bit"
-ADAPTER_DIR = os.path.join(ROOT, "adapters", "sft_v2")
-
-SYSTEM_PROMPT = (
-    "You are a meticulous supply-planning assistant. Answer each question "
-    "by calling the available tools. Output ONLY a JSON object with keys "
-    '"tool_calls" (list of {{"name","args"}}) and "answer" (short explanation). '
-    "If the question cannot be answered from the tools, output an empty "
-    '"tool_calls" list and a refusal or clarification answer.\n\n'
-    "Tools:\n{tools}"
-)
+ADAPTER_DIR = os.path.join(ROOT, "adapters", "sft_v3")
+MAX_TOKENS = 512
 
 
 def _generate(model, tokenizer, messages):
     prompt = tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True
     )
-    return generate(model, tokenizer, prompt=prompt, max_tokens=256, verbose=False)
+    return generate(model, tokenizer, prompt=prompt, max_tokens=MAX_TOKENS, verbose=False)
 
 
 def _execute(conn, calls):
     outs = []
     for c in calls:
+        if not isinstance(c, dict) or "name" not in c:
+            outs.append({"tool": None, "error": "invalid call object"})
+            continue
+        args = c.get("args", {})
+        if not isinstance(args, dict):
+            outs.append({"tool": c.get("name"), "error": "args must be an object"})
+            continue
         try:
-            outs.append(TOOL_FUNCS[c["name"]](conn, **c.get("args", {})))
-        except Exception:  # noqa: BLE001
-            outs.append({"tool": c.get("name"), "error": "exception"})
+            outs.append(TOOL_FUNCS[c["name"]](conn, **args))
+        except Exception as exc:  # noqa: BLE001
+            outs.append({"tool": c.get("name"), "error": str(exc)})
     return outs
 
 
@@ -62,32 +67,44 @@ def main():
     conn = connect()
     model, tokenizer = load(MODEL, adapter_path=ADAPTER_DIR)
 
-    system = SYSTEM_PROMPT.format(tools=json.dumps(TOOL_SCHEMAS, indent=2))
-
     src = os.path.join(ROOT, "data", "splits", "dev.jsonl")
     with open(src) as f:
         examples = [json.loads(l) for l in f][:5]
 
     print("=" * 60)
-    print("Planner Co-Pilot — 5-minute demo (SFT v2, single-turn)")
+    print("Planner Co-Pilot — 5-minute demo (SFT v3, two-turn)")
     print("=" * 60)
 
     records = []
     for i, ex in enumerate(examples, 1):
         question = ex["question"]
-        messages = [
-            {"role": "system", "content": system},
-            {"role": "user", "content": f"Q: {question}\nA:"},
-        ]
-        gen = _generate(model, tokenizer, messages)
-        parsed = ev.rb._parse_generation(gen)
-        pred_calls = parsed.get("tool_calls", []) or []
-        pred_answer = parsed.get("answer", "") or ""
+        t0 = time.time()
+
+        gen1 = _generate(model, tokenizer, turn1_messages(question))
+        parsed1 = ev.rb._parse_generation(gen1)
+        if isinstance(parsed1, list):
+            pred_calls = parsed1
+        elif isinstance(parsed1, dict):
+            c = parsed1.get("tool_calls", [])
+            pred_calls = c if isinstance(c, list) else []
+        else:
+            pred_calls = []
+
         pred_outputs = _execute(conn, pred_calls)
+
+        gen2 = _generate(model, tokenizer, turn2_messages(question, pred_calls, pred_outputs))
+        parsed2 = ev.rb._parse_generation(gen2)
+        if isinstance(parsed2, dict):
+            ans = parsed2.get("answer", "")
+            pred_answer = ans if isinstance(ans, str) else str(ans)
+        else:
+            pred_answer = str(parsed2) if parsed2 is not None else ""
+
+        latency_ms = round((time.time() - t0) * 1000, 1)
 
         gold_calls = ex.get("gold_tool_calls") or []
         gold_outputs = _execute(conn, gold_calls)
-        records.append({
+        rec = {
             "question": question,
             "category": ex["category"],
             "answerable": ex["answerable"],
@@ -96,13 +113,16 @@ def main():
             "predicted_answer": pred_answer,
             "gold_tool_calls": gold_calls,
             "gold_tool_outputs": gold_outputs,
-        })
+        }
+        records.append(rec)
 
-        print(f"\n--- Question {i} [{ex['category']}] ---")
+        nf = numeric_faithfulness([rec])
+        print(f"\n--- Question {i} [{ex['category']}] ({latency_ms} ms) ---")
         print(f"Q: {question}")
         print(f"Predicted tool calls: {json.dumps(pred_calls)}")
         print(f"Tool outputs: {json.dumps(pred_outputs, default=str)}")
         print(f"Answer: {pred_answer}")
+        print(f"Grounded (numeric faithfulness): {nf == 1.0}")
 
     def metrics(rs):
         return {
