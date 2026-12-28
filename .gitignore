@@ -6,3 +6,18 @@ data/
 .env
 .ipynb_checkpoints
 .DS_Store
+
+# Frontend build & dependencies
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+
+# Test, agent, and scratch artifacts
+.pytest_cache/
+.agents/
+.claude/
+.superpowers/
+docs/superpowers/
+results/*.out
+results/*.log
+results/*_records.json

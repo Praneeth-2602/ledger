@@ -44,13 +44,33 @@ Writes `results/drift_replay.json` with per-slice metrics on `schema_shifted_tes
 
 ## Demo
 
-5-minute end-to-end demo: generate → execute → answer on 5 dev questions:
+5-minute end-to-end demo: aligned two-turn generate → execute → answer on 5 dev questions (SFT v3):
 
 ```bash
 python3 tools/demo.py
 ```
 
-Prints question → predicted tool calls → tool output → answer for each question, plus summary metrics.
+Prints question → predicted tool calls → tool output → answer → grounding check for each question, plus summary metrics.
+
+## Explainability & UI
+
+Score explanation quality (rubric 1–5 + number-level provenance trace) and export a 50-example calibration sample:
+
+```bash
+python3 scripts/eval_explanation_quality.py
+```
+
+Launch the local React + FastAPI web app (chat + inline number provenance + explainability inspector + CSV/Parquet upload + locked evals):
+
+```bash
+uvicorn app.api:app --host 127.0.0.1 --port 8000
+```
+
+Then open `http://127.0.0.1:8000` (serves the built `web/dist` bundle directly). For frontend hot-reload during development:
+
+```bash
+cd web && npm run dev
+```
 
 ## Results
 
